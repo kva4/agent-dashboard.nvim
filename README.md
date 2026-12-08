@@ -1,10 +1,11 @@
 # agent-dashboard.nvim
 
-A floating Neovim dashboard for multiple agent terminals. The sidebar shows live
-agent states and recent sessions for the current directory, merging OpenCode and
-Claude Code by last activity. Resume a session in an unused terminal (or a new
-slot if all are occupied), switch slots without stopping their jobs, and see an
-optional status badge in tmux.
+A floating Neovim dashboard for multiple agent terminals on Linux, macOS, and
+Windows. The sidebar shows live agent states and recent sessions for the current
+directory, merging OpenCode, Claude Code, and Antigravity CLI (`agy`) by last
+activity. Resume a session in an unused terminal (or a new slot if all are
+occupied), switch slots without stopping their jobs, and see an optional status
+badge in tmux.
 
 ![agent-dashboard.nvim demo](assets/demo.gif)
 
@@ -25,8 +26,8 @@ it fits workflows where tmux already manages windows and panes.
   never stops a job.
 - **Work alongside tmux.** tmux keeps managing windows and panes. The plugin
   only adds an optional status badge to your existing window format.
-- **Use the agents' own tools.** Sessions come from what OpenCode and Claude
-  Code already store, and resume with their own commands.
+- **Use the agents' own tools.** Sessions come from what OpenCode, Claude Code,
+  and Antigravity CLI already store, and resume with their own commands.
 - **Keep the status contract small.** Any agent that writes one JSON file per
   terminal can report live status.
 - **Make everything optional.** Reporters, tmux, and notifications are all
@@ -38,10 +39,11 @@ it fits workflows where tmux already manages windows and panes.
 
 ## Requirements
 
-- Neovim 0.10+
-- `opencode` and/or `claude` on `PATH` to resume sessions
-- `jq` for the bundled Claude Code reporter
-- `tmux` for the optional badge
+- Neovim 0.10+ (Linux, macOS, or Windows)
+- `opencode`, `claude`, and/or `agy` on `PATH` to resume sessions
+- `jq` for the bundled Claude Code bash reporter
+- `sqlite3` (optional; Antigravity session discovery falls back to Python or a built-in Lua reader when unavailable)
+- `tmux` for the optional badge (Linux/macOS)
 
 ## Install with lazy.nvim
 
@@ -71,12 +73,16 @@ setup that keeps shortcuts under your control:
 ```lua
 dashboard.setup({
     recent_limit = 10,
+    opencode_timeout = 5000, -- ms before giving up on `opencode` listing sessions
+    antigravity_timeout = 5000, -- ms before falling back on Antigravity SQLite discovery
     height = 0.78, -- fraction of the available editor height
     tmux = true,
     notifications = { enabled = true, macos = false },
     restore = "session", -- "session", "manual", or false
     -- slots_dir = vim.fn.stdpath("state") .. "/agent-dashboard/slots",
     -- claude_projects = vim.fn.expand("~/.claude/projects"),
+    -- antigravity_dir = vim.fn.expand("~/.gemini/antigravity-cli"),
+    -- antigravity_config_dir = vim.fn.expand("~/.gemini/config"),
     keys = {
         list = "<C-h>", next = "<M-j>", previous = "<M-k>",
         hide = "<C-q>", escape = "jk", capture = "<M-c>",
@@ -115,6 +121,11 @@ dashboard opens and every 30 seconds while visible.
 OpenCode V2 sessions are queried by directory through `opencode api`, so changes
 to the repository's project identity do not hide existing conversations. Older
 OpenCode releases fall back to `opencode session list`.
+Antigravity sessions are discovered from `~/.gemini/antigravity-cli` (matching
+workspace `file://` URIs across Linux, macOS, and Windows paths, including drive
+letters and symlinks) using `sqlite3` when available, falling back to Python's
+`sqlite3` module or a built-in pure-Lua reader when neither is installed. Recent
+sessions are badged `CC` (Claude Code), `OC` (OpenCode), or `AG` (Antigravity).
 
 The status symbols are `!` blocked, `●` working, `○` idle, `✓` unseen completed
 turn, `?` unknown, and `↻` restored but not resumed yet. Status reports are optional; without one, the terminal
@@ -128,12 +139,12 @@ be included in a statusline.
 
 ## Restoring slots
 
-The dashboard remembers which Claude Code and OpenCode sessions are open in each
+The dashboard remembers which Claude Code, OpenCode, and Antigravity sessions are open in each
 slot, under `slots_dir`. Slots are saved for the loaded Neovim session file
 (`v:this_session`), or for the working directory when no session is loaded. With the default
 `restore = "session"`, loading a Neovim session (`nvim -S`, for example from
 tmux-resurrect) recreates those slots. Each restored slot shows `↻` and resumes
-its session with `claude --resume` or `opencode --session` the first time you
+its session with `claude --resume`, `opencode --session`, or `agy --conversation` the first time you
 open it, so no agents start in the background. Attached topics are reattached.
 
 Use `restore = "manual"` to restore only with `:AgentDashboard restore`, or
@@ -144,8 +155,10 @@ same session or directory share one saved list, and the last one to change wins.
 ## Commands and editor context
 
 `:AgentDashboard` toggles the dashboard. Subcommands include `open N`, `add`, `restore`,
-`send [selection|file|location]`, and `hooks`. The hooks command prints a
-ready-to-paste Claude Code hooks object using the installed reporter path.
+`send [selection|file|location]`, and `hooks [claude|antigravity|antigravity-settings]`.
+The `hooks` command prints a ready-to-paste JSON snippet using the installed
+reporter path and OS-appropriate command quoting (`sh -c` on Unix, `cmd /c` on
+Windows).
 
 Send the last visual selection with `:AgentDashboard send` (or
 `:AgentDashboard send selection`), the current file with `:AgentDashboard send file`,
@@ -210,7 +223,11 @@ Capture has been checked with Claude Code 2.1.286, OpenCode 1.18.30, and OpenCod
 server and transient generation on a disposable fork, without an agent tool
 loop or changes to the source conversation. The selected capture model, including
 an optional `#variant`, is set only on the helper. Legacy V1 capture uses `curl`;
-both versions use `ps` for crash recovery.
+both versions use `ps` on Unix (and PowerShell `Get-CimInstance` on Windows) for
+crash recovery. Antigravity capture reads the source conversation transcript
+read-only (`transcript.jsonl`), runs a disposable `agy --input-format stream-json --output-format stream-json`
+worker with all tools denied via `--settings`, and removes the helper afterward
+with `agy conversations clean --yes`.
 
 Choose shared defaults for note and brief capture by source harness:
 
@@ -219,6 +236,7 @@ require("agent_dashboard").setup({
     capture_models = {
         claude = "claude-sonnet-5-5",
         opencode = "openai/gpt-6.1-sol",
+        -- antigravity = "gemini-4-neon-medium", -- optional; defaults to agy's active model
     },
 })
 ```
@@ -232,10 +250,12 @@ require("agent_dashboard").setup({
         note = {
             claude = "sonnet",
             opencode = "anthropic/claude-sonnet-4-6",
+            -- antigravity = "gemini-4-carbon-medium",
         },
         brief = {
             claude = "opus",
             opencode = "openai/gpt-6.1-sol",
+            -- antigravity = "gemini-4-neon-high",
         },
     },
 })
@@ -243,8 +263,8 @@ require("agent_dashboard").setup({
 
 Use model IDs available in your configured providers. Each kind-specific model
 overrides the shared setting for that harness; omitted values fall back to
-`capture_models.claude` or `capture_models.opencode`, including the plugin
-defaults. Existing configurations remain valid. Restart Neovim after changing
+`capture_models.claude`, `capture_models.opencode`, or `capture_models.antigravity`,
+including the plugin defaults. Existing configurations remain valid. Restart Neovim after changing
 your setup configuration. The popup initially uses these defaults, then preselects
 the last model actually used for each source harness and capture kind. Selections
 are remembered only when capture starts, not when the picker is edited or
@@ -253,7 +273,8 @@ cancelled. They persist across Neovim restarts in `model-history.json` under
 
 Claude accepts a model alias or full model ID supported by Claude Code. OpenCode
 uses `provider/model` identifiers (optionally `#variant` in V2) from your
-configured providers. The shared values in the first example are the plugin
+configured providers. Antigravity accepts model IDs listed by `agy models` (or
+leaves selection to `agy`'s default when unset). The shared values in the first example are the plugin
 defaults. These settings apply to
 isolated capture; consolidation uses the model in the selected agent terminal.
 
@@ -278,13 +299,14 @@ session-local to the current Neovim process.
 The older distill/brief prompt-pasting workflow is not the capture interface.
 Do not configure or rely on legacy distill/brief prompt settings for capture.
 
-Claude Code receives the brief from the configured `SessionStart` reporter.
-OpenCode receives a brief-reading prompt only when the dashboard resumes a
-session in an attached slot, after the reporter identifies that session as idle.
+Claude Code and new Antigravity CLI sessions receive the brief from their
+configured `SessionStart` reporters. OpenCode and resumed Antigravity sessions
+receive a brief-reading prompt only when the dashboard resumes a session in an
+attached slot, after the reporter identifies that session as idle.
 The prompt is pasted once without submitting it; press Enter to send it. Manual
-OpenCode starts do not receive this prompt. Claude's next SessionStart reads the
-current attachment from a per-slot file, so attaching or detaching takes effect
-without restarting the shell. Topic attachments last for the current Neovim process; the files
+OpenCode starts do not receive this prompt. Claude's and Antigravity's next
+`SessionStart` read the current attachment from a per-slot file, so attaching or
+detaching takes effect without restarting the shell. Topic attachments last for the current Neovim process; the files
 remain on disk and can be placed in a Git repository if you want to share them.
 See [`docs/design/topics.md`](docs/design/topics.md) for the storage format,
 configuration, Lua API, and workflow details.
@@ -347,14 +369,45 @@ notifications do not mark Claude as blocked. Preserve your existing
 hooks and adjust the path when installing elsewhere. The script does nothing
 outside a dashboard terminal. Restart Claude Code after changing its hooks.
 
+### Antigravity CLI
+
+The cross-platform reporter is in `extras/antigravity/agent-dashboard-report.lua`.
+It runs under Neovim (`nvim --headless -u NONE -i NONE -l`), so it works on
+Linux, macOS, and Windows with no `bash` or `jq` requirement.
+
+1. **Live status (`idle`, `working`, `blocked`, unseen turns, and live titles):**
+   Run `:AgentDashboard hooks antigravity-settings` and merge the `title` block
+   into `~/.gemini/antigravity-cli/settings.json` (on Windows,
+   `%USERPROFILE%\.gemini\antigravity-cli\settings.json`). Using `title` leaves
+   your `statusLine` untouched while still reporting permission prompts
+   (`tool_confirmation_pending` / `reviewing`) and `/resume` switches.
+2. **Topic brief injection on new sessions (optional, or as fallback status):**
+   Run `:AgentDashboard hooks antigravity` and merge the `agent-dashboard` entry
+   into `~/.gemini/config/hooks.json` (on Windows,
+   `%USERPROFILE%\.gemini\config\hooks.json`). Note that Antigravity loads hooks
+   from `~/.gemini/config/hooks.json`, not `settings.json`.
+
+Both commands generate OS-appropriate quoting (`sh -c` on Linux/macOS, `cmd /c`
+on Windows). You can enable either or both; turn counts will not double-increment
+when both are configured. Outside a dashboard terminal the script is a no-op
+(printing `{}` for hooks so Antigravity parses them cleanly). Restart `agy`
+after updating its config.
+
 ## Check
 
 ```sh
+nvim --headless -u NONE -i NONE -l tests/platform.lua
 nvim --headless -u NONE -i NONE -l tests/agent_dashboard.lua
+nvim --headless -u NONE -i NONE -l tests/antigravity.lua
 nvim --headless -u NONE -i NONE -l tests/restore.lua
 nvim --headless -u NONE -i NONE -l tests/topics.lua
 nvim --headless -u NONE -i NONE -l tests/topics_dashboard.lua
 nvim --headless -u NONE -i NONE -l tests/topics_delivery.lua
+nvim --headless -u NONE -i NONE -l tests/capture.lua
+nvim --headless -u NONE -i NONE -l tests/capture_opencode.lua
+nvim --headless -u NONE -i NONE -l tests/capture_antigravity.lua
+nvim --headless -u NONE -i NONE -l tests/capture_model_history.lua
+nvim --headless -u NONE -i NONE -l tests/capture_ui.lua
 node --check extras/opencode/agent-dashboard-tui.js
 bash -n extras/claude/agent-dashboard-report.sh
 ```

@@ -1,4 +1,5 @@
 local M = {}
+local platform = require("agent_dashboard.platform")
 local tmux = require("agent_dashboard.tmux")
 local session_source = require("agent_dashboard.sessions")
 local topic_source = require("agent_dashboard.topics")
@@ -21,9 +22,15 @@ local selected, list_buf, list_win, terminal_win, origin_win, timer, state_dir
 local changing = false
 local saved = {}
 local deliver_opencode_topic
-local resume_commands = { claude = "claude --resume ", opencode = "opencode --session " }
+local harnesses = {
+    claude = { exe = "claude", name = "Claude", badge = "CC", slot_label = "claude", resume = "claude --resume " },
+    opencode = { exe = "opencode", name = "OpenCode", badge = "OC", slot_label = "opencode", resume = "opencode --session " },
+    antigravity = { exe = "agy", name = "Antigravity", badge = "AG", slot_label = "agy", resume = "agy --conversation " },
+}
 local config = {
     recent_limit = 10,
+    opencode_timeout = 5000,
+    antigravity_timeout = 5000,
     -- "session": resume saved slots when an nvim session loads; "manual": only
     -- via :AgentDashboard restore; false: don't remember slots at all.
     restore = "session",
@@ -129,9 +136,7 @@ local function terminal_config()
 end
 
 local function process_alive(pid)
-    if type(pid) ~= "number" or pid <= 0 then return true end
-    local ok, result = pcall(vim.uv.kill, pid, 0)
-    return ok and result ~= nil and result ~= false
+    return platform.process_alive(pid)
 end
 
 local function report_stale(report)
@@ -143,12 +148,13 @@ local function slot_owns_report(term, pid)
     local ok, shell_pid = pcall(vim.fn.jobpid, term.job_id)
     if not ok or type(shell_pid) ~= "number" or shell_pid <= 0 then return true end
     local current = pid
+    local windows = platform.is_windows()
     for _ = 1, 10 do
         if current == shell_pid then return true end
         local got_proc, process = pcall(vim.api.nvim_get_proc, current)
         if not got_proc or type(process) ~= "table" or type(process.ppid) ~= "number" then return true end
         if process.ppid == shell_pid then return true end
-        if process.ppid <= 1 then return false end
+        if process.ppid <= 0 or process.ppid == current or (not windows and process.ppid == 1) then return false end
         current = process.ppid
     end
     return false
@@ -216,7 +222,8 @@ local function render()
                 - vim.fn.strdisplaywidth(symbol) - 1
             lines[#lines + 1] = prefix .. fit_title(title, width) .. " " .. symbol
         else
-            lines[#lines + 1] = string.format(" %d %-8s %s", index, agent, symbol)
+            local slot_agent = harnesses[agent] and harnesses[agent].slot_label or agent
+            lines[#lines + 1] = string.format(" %d %-8s %s", index, slot_agent, symbol)
         end
         rows[#lines] = { slot = id }
         slot_lines[id] = #lines - 1
@@ -285,7 +292,7 @@ local function render()
     local available = math.max(0, height - #lines - 4)
     for index = 1, math.min(#recent, available, config.recent_limit) do
         local session = recent[index]
-        local label = session.harness == "claude" and "CC" or "OC"
+        local label = harnesses[session.harness] and harnesses[session.harness].badge or "??"
         local max_title = math.max(1, vim.api.nvim_win_get_width(list_win) - 6)
         lines[#lines + 1] = string.format(" %s %s", label, fit_title(session_title(session), max_title))
         rows[#lines] = { session = session }
@@ -337,16 +344,28 @@ local function refresh_sessions()
         recent, recent_cwd = {}, cwd
         render()
     end
-    session_source.refresh(cwd, function(sessions)
-        if generation ~= refresh_generation then return end
-        refresh_pending = false
-        if cwd ~= vim.fn.getcwd() then refresh_at = 0; return end
+    local function show(sessions)
         recent = {}
         for _, session in ipairs(sessions) do
             if not capture.is_helper(session.harness, session.id) then recent[#recent + 1] = session end
         end
         render()
-    end, config)
+    end
+    session_source.refresh(cwd, function(sessions)
+        if generation ~= refresh_generation then return end
+        refresh_pending = false
+        if cwd ~= vim.fn.getcwd() then refresh_at = 0; return end
+        show(sessions)
+    end, config, function(immediate)
+        if generation ~= refresh_generation or cwd ~= vim.fn.getcwd() then return end
+        local replaced = {}
+        for _, session in ipairs(immediate) do replaced[session.harness] = true end
+        local sessions = vim.list_extend(vim.tbl_filter(function(session)
+            return not replaced[session.harness] and session.harness == "opencode"
+        end, recent), immediate)
+        table.sort(sessions, function(a, b) return a.updated > b.updated end)
+        show(sessions)
+    end)
 end
 
 -- Slots belong to the loaded nvim session when there is one, so they come
@@ -465,7 +484,7 @@ local function start_terminal(id, command)
         term.exited = true
         vim.notify("Could not start agent shell " .. selected_index(), vim.log.levels.ERROR)
     elseif command then
-        vim.api.nvim_chan_send(term.job_id, command .. "\n")
+        vim.api.nvim_chan_send(term.job_id, command .. platform.term_newline())
     end
 end
 
@@ -483,17 +502,23 @@ local function open_slot(id, command, session)
     if restored then
         term.restore = nil
         session = { id = term.session_id, harness = term.agent, title = term.title, project = term.cwd }
-        if vim.fn.executable(session.harness) == 1 then
-            command = resume_commands[session.harness] .. vim.fn.shellescape(session.id)
+        local info = harnesses[session.harness]
+        if info and vim.fn.executable(info.exe) == 1 then
+            command = info.resume .. vim.fn.shellescape(session.id)
+        elseif info then
+            vim.notify(info.exe .. " is not available on PATH", vim.log.levels.WARN)
         else
-            vim.notify(session.harness .. " is not available on PATH", vim.log.levels.WARN)
+            vim.notify("No resume command configured for " .. tostring(session.harness), vim.log.levels.WARN)
         end
     end
     local old_cwd = term.cwd or vim.fn.getcwd()
-    local requested_cwd = session and vim.fn.fnamemodify(vim.fn.expand(
-        session.project and session.project ~= "" and session.project or vim.fn.getcwd()), ":p")
-    local cwd_changed = requested_cwd and vim.fn.fnamemodify(requested_cwd, ":p")
-        ~= vim.fn.fnamemodify(old_cwd, ":p")
+    local requested_cwd
+    if session then
+        local target_dir = session.project and session.project ~= "" and session.project or vim.fn.getcwd()
+        if target_dir:sub(1, 1) == "~" then target_dir = vim.fn.expand(target_dir) end
+        requested_cwd = platform.is_abs(target_dir) and target_dir or vim.fn.fnamemodify(target_dir, ":p")
+    end
+    local cwd_changed = requested_cwd and not platform.same_path(requested_cwd, old_cwd)
     term.cwd = requested_cwd or old_cwd
     local spawn = not term.bufnr or not vim.api.nvim_buf_is_valid(term.bufnr) or term.exited
         or (term.job_id and vim.fn.jobwait({ term.job_id }, 0)[1] ~= -1)
@@ -526,13 +551,15 @@ local function open_slot(id, command, session)
     end
     if spawn then
         start_terminal(id, command)
-        if restored and session.harness == "opencode" then deliver_opencode_topic(id, term) end
+        if restored and (session.harness == "opencode" or session.harness == "antigravity") then
+            deliver_opencode_topic(id, term)
+        end
     elseif command then
         term.claimed = true
         states[id] = nil
         vim.fn.delete(state_dir .. "/" .. id .. ".json")
         term.pending_topic, term.topic_delivered = nil, nil
-        vim.api.nvim_chan_send(term.job_id, command .. "\n")
+        vim.api.nvim_chan_send(term.job_id, command .. platform.term_newline())
     end
     changing = false
     mark_seen(id)
@@ -569,8 +596,13 @@ local function open_session(session)
             return
         end
     end
-    if vim.fn.executable(session.harness) == 0 then
-        vim.notify(session.harness .. " is not available on PATH", vim.log.levels.WARN)
+    local info = harnesses[session.harness]
+    if not info then
+        vim.notify("No resume command configured for " .. tostring(session.harness), vim.log.levels.WARN)
+        return
+    end
+    if vim.fn.executable(info.exe) == 0 then
+        vim.notify(info.exe .. " is not available on PATH", vim.log.levels.WARN)
         return
     end
     local function shell_busy(term)
@@ -601,15 +633,10 @@ local function open_session(session)
         vim.notify("Agent dashboard slot limit reached", vim.log.levels.WARN)
         return
     end
-    local command = resume_commands[session.harness]
-    if not command then
-        vim.notify("No resume command configured for " .. tostring(session.harness), vim.log.levels.WARN)
-        return
-    end
     local id = target or create_slot()
     local term = terminals[id]
-    open_slot(id, command .. vim.fn.shellescape(session.id), session)
-    if session.harness == "opencode" then deliver_opencode_topic(id, term) end
+    open_slot(id, info.resume .. vim.fn.shellescape(session.id), session)
+    if session.harness == "opencode" or session.harness == "antigravity" then deliver_opencode_topic(id, term) end
     remember(id)
 end
 
@@ -913,7 +940,7 @@ function M.consolidate(id)
 end
 
 local function canonical_path(path)
-    return vim.uv.fs_realpath(path) or vim.fn.fnamemodify(path, ":p")
+    return platform.path_key(vim.uv.fs_realpath(path) or vim.fn.fnamemodify(path, ":p"))
 end
 
 local function accept_brief_proposal(id)
@@ -971,13 +998,41 @@ function M.review_consolidation(id)
 end
 
 function M.claude_hook_path()
-    local source = debug.getinfo(1, "S").source:sub(2)
-    local root = source:gsub("/lua/agent_dashboard/init%.lua$", "")
-    return root .. "/extras/claude/agent-dashboard-report.sh"
+    return platform.plugin_root() .. "/extras/claude/agent-dashboard-report.sh"
 end
 
-function M.hooks()
-    local command = "bash " .. vim.fn.shellescape(M.claude_hook_path())
+function M.antigravity_reporter_path()
+    return platform.plugin_root() .. "/extras/antigravity/agent-dashboard-report.lua"
+end
+
+local function antigravity_command(action)
+    return "nvim --headless -u NONE -i NONE -l " .. platform.command_quote(M.antigravity_reporter_path()) .. " " .. action
+end
+
+function M.antigravity_settings()
+    return vim.json.encode({
+        title = {
+            type = "command",
+            command = antigravity_command("status"),
+        },
+    })
+end
+
+function M.hooks(target)
+    if target == "antigravity" then
+        return vim.json.encode({
+            ["agent-dashboard"] = {
+                SessionStart = { { type = "command", command = antigravity_command("start") } },
+                PreInvocation = { { type = "command", command = antigravity_command("working") } },
+                Stop = { { type = "command", command = antigravity_command("idle") } },
+            },
+        })
+    elseif target == "antigravity-settings" then
+        return M.antigravity_settings()
+    elseif target ~= nil and target ~= "claude" then
+        return nil, "Usage: AgentDashboard hooks [claude|antigravity|antigravity-settings]"
+    end
+    local command = "bash " .. platform.command_quote(M.claude_hook_path())
     local hooks = { hooks = {
         SessionStart = { { hooks = { { type = "command", command = command .. " start" } } } },
         UserPromptSubmit = { { hooks = { { type = "command", command = command .. " working" } } } },
@@ -1091,7 +1146,7 @@ local function delete_recent_session()
             return
         end
     end
-    local label = session.harness == "claude" and "Claude" or "OpenCode"
+    local label = harnesses[session.harness] and harnesses[session.harness].name or tostring(session.harness)
     if vim.fn.confirm("Delete " .. label .. " session \"" .. session_title(session) .. "\"? This can't be undone.",
         "&Yes\n&No", 2) ~= 1 then return end
     session_source.delete(session, vim.fn.getcwd(), function(ok, err)
@@ -1128,18 +1183,23 @@ local function attach_row_topic()
 end
 
 local function browse_skills()
+    local cwd = vim.fn.getcwd()
     local roots = {
         vim.fn.expand("~/.claude/skills"),
-        vim.fn.getcwd() .. "/.claude/skills",
+        platform.join(cwd, ".claude", "skills"),
+        platform.join(platform.antigravity_config_dir(config), "skills"),
+        platform.join(cwd, ".agents", "skills"),
+        platform.join(cwd, ".agent", "skills"),
     }
     local files, seen = {}, {}
     for _, root in ipairs(roots) do
         for _, path in ipairs(vim.fn.globpath(root, "*/SKILL.md", false, true)) do
-            if not seen[path] then seen[path] = true; files[#files + 1] = path end
+            local key = platform.path_key(path)
+            if not seen[key] then seen[key] = true; files[#files + 1] = path end
         end
     end
     table.sort(files)
-    if #files == 0 then vim.notify("No Claude skills found", vim.log.levels.INFO); return end
+    if #files == 0 then vim.notify("No agent skills found", vim.log.levels.INFO); return end
     vim.ui.select(files, { prompt = "Skills", format_item = function(path)
         return vim.fn.fnamemodify(vim.fn.fnamemodify(path, ":h"), ":t") .. " — " .. path
     end }, function(path)
@@ -1315,7 +1375,7 @@ local function poll()
                 term.claimed = true
                 local stale = report_stale(report)
                 local pending = term.pending_topic
-                if pending and (report.agent == "opencode" or report.agent == nil)
+                if pending and (report.agent == "opencode" or report.agent == "antigravity" or report.agent == nil)
                     and report.session == pending.session
                     and report.state == "idle" and not stale and term.topic_id == pending.topic then
                     term.pending_topic = nil
@@ -1329,11 +1389,16 @@ local function poll()
                     entry = { session = report.session, seen = report.turn == 0, turn = 0 }
                     states[id] = entry
                 end
-                if type(report.project) == "string" and report.project:sub(1, 1) == "/" then
+                if type(report.project) == "string" and platform.is_abs(report.project) then
                     entry.project = report.project
                 end
+                local title_changed = false
+                if type(report.title) == "string" and report.title ~= "" and term.title ~= report.title then
+                    term.title = report.title
+                    title_changed = true
+                end
                 if entry.state ~= report.state or entry.stale ~= stale
-                    or entry.turn ~= report.turn or entry.pid ~= report.pid then
+                    or entry.turn ~= report.turn or entry.pid ~= report.pid or title_changed then
                     local previous_state, previous_turn = entry.state, entry.turn
                     if report.state == "working" then entry.seen = false end
                     if report.state == "idle" and report.turn > entry.turn then
@@ -1344,11 +1409,12 @@ local function poll()
                     entry.pid = report.pid
                     term.agent = entry.agent
                     if selected ~= id or not valid(terminal_win) then
+                        local agent_name = harnesses[entry.agent] and harnesses[entry.agent].name or tostring(entry.agent)
                         local message
                         if report.state == "blocked" and previous_state ~= "blocked" then
-                            message = (entry.agent == "claude" and "Claude" or "OpenCode") .. " is waiting for permission"
+                            message = agent_name .. " is waiting for permission"
                         elseif report.state == "idle" and report.turn > previous_turn then
-                            message = (entry.agent == "claude" and "Claude" or "OpenCode") .. " finished a turn"
+                            message = agent_name .. " finished a turn"
                         end
                         local notifications = type(config.notifications) == "table"
                             and config.notifications or { enabled = config.notifications ~= false }
@@ -1439,8 +1505,8 @@ local function handle_topic_command(args)
         local ok, err = M.attach_topic(selected_index(), nil)
         if not ok then vim.notify(err, vim.log.levels.WARN) end
     elseif action == "export-skill" then
-        if not id then vim.notify("Usage: AgentDashboard topic export-skill <id>", vim.log.levels.WARN); return end
-        local path, err = topic_source.export_skill(id)
+        if not id then vim.notify("Usage: AgentDashboard topic export-skill <id> [claude|antigravity]", vim.log.levels.WARN); return end
+        local path, err = topic_source.export_skill(id, args[4])
         vim.notify(path or err, path and vim.log.levels.INFO or vim.log.levels.ERROR)
     else
         vim.notify("Usage: AgentDashboard topic [new|open|list|attach|detach|export-skill]", vim.log.levels.WARN)
@@ -1501,6 +1567,7 @@ function M.setup(opts)
     topic_source.setup(config.topics)
     capture.setup({ dir = config.capture_dir or (vim.fn.stdpath("state") .. "/agent-dashboard/capture"),
         models = config.capture_models,
+        antigravity_dir = config.antigravity_dir,
         on_change = function()
             refresh_topics()
             render()
@@ -1585,7 +1652,9 @@ function M.setup(opts)
         elseif action == "skills" then
             browse_skills()
         elseif action == "hooks" then
-            vim.api.nvim_echo({ { M.hooks() } }, true, {})
+            local output, err = M.hooks(args[2])
+            if output then vim.api.nvim_echo({ { output } }, true, {})
+            else vim.notify(err, vim.log.levels.WARN) end
         else
             vim.notify("Usage: AgentDashboard [toggle|open N|add|restore|send|topic|note|distill|brief|consolidate|skills|hooks]",
                 vim.log.levels.WARN)

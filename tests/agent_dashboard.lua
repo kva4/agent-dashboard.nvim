@@ -168,6 +168,24 @@ for _, mode in ipairs({ "legacy", "invalid", "bad-envelope", "empty", "failed", 
 end
 list_mode = "v2"
 
+-- A hanging `opencode` must not hide Claude sessions.
+do
+    local hung_job, stopped, partial, final, calls = 4242, nil, nil, 0, 0
+    local mocked_jobstart, jobstop = vim.fn.jobstart, vim.fn.jobstop
+    vim.fn.jobstart = function() calls = calls + 1; return hung_job end
+    vim.fn.jobstop = function(id) stopped = id; return 1 end
+    local hung
+    source.refresh(cwd, function(sessions) hung, final = sessions, final + 1 end,
+        { claude_projects = root, opencode_timeout = 50 }, function(sessions) partial = sessions end)
+    assert(partial and #partial >= 3 and hung == nil, "Claude sessions are delivered before OpenCode answers")
+    for _, session in ipairs(partial) do assert(session.harness == "claude") end
+    assert(vim.wait(1000, function() return hung ~= nil end), "a hanging OpenCode query times out")
+    assert(stopped == hung_job and calls == 1, "the timed-out job is stopped without a legacy retry")
+    assert(#hung == #partial)
+    vim.wait(100)
+    assert(final == 1, "the callback runs once")
+    vim.fn.jobstart, vim.fn.jobstop = mocked_jobstart, jobstop
+end
 -- Deleting a Claude session removes its transcript and companion folder, and rejects bad ids.
 vim.fn.mkdir(dir .. "/" .. other_uuid, "p")
 vim.fn.writefile({ "{}" }, dir .. "/" .. other_uuid .. "/tool-result.txt")
