@@ -71,6 +71,7 @@ setup that keeps shortcuts under your control:
 ```lua
 dashboard.setup({
     recent_limit = 5,
+    opencode_timeout = 5000, -- ms before giving up on `opencode` listing sessions
     height = 0.78, -- fraction of the available editor height
     tmux = true,
     notifications = { enabled = true, macos = false },

@@ -225,19 +225,38 @@ function M.delete(session, cwd, callback, opts)
     end
 end
 
-function M.refresh(cwd, callback, opts)
+-- `opencode` can hang (e.g. a wrapper waiting on an interactive login), so Claude
+-- sessions go to `on_partial` at once and the query is dropped on timeout.
+function M.refresh(cwd, callback, opts, on_partial)
     opts = opts or {}
     local limit = opts.recent_limit or 10
     local claude = claude_sessions(cwd, limit, opts.claude_projects)
     if vim.fn.executable("opencode") == 0 then callback(merge({}, claude, limit)); return end
+    if on_partial then on_partial(vim.list_slice(claude, 1, limit)) end
+
+    local finished, job, timer = false, nil, vim.uv.new_timer()
+    local function finish(opencode)
+        if finished then return end
+        finished = true
+        timer:stop()
+        timer:close()
+        callback(merge(opencode, claude, limit))
+    end
+    timer:start(opts.opencode_timeout or 5000, 0, vim.schedule_wrap(function()
+        if finished then return end
+        local running = job
+        finish({})
+        if running and running > 0 then pcall(vim.fn.jobstop, running) end
+    end))
 
     local stdout = {}
-    local job = vim.fn.jobstart({ "opencode", "session", "list", "--format", "json", "--max-count",
+    job = vim.fn.jobstart({ "opencode", "session", "list", "--format", "json", "--max-count",
         tostring(math.max(10, limit * 2)) }, {
         cwd = cwd,
         stdout_buffered = true,
         on_stdout = function(_, data) stdout = data end,
         on_exit = function(_, code)
+            if finished then return end
             local sessions = {}
             if code == 0 then
                 local ok, parsed = pcall(vim.json.decode, table.concat(stdout, "\n"))
@@ -254,10 +273,10 @@ function M.refresh(cwd, callback, opts)
                     end
                 end
             end
-            callback(merge(sessions, claude, limit))
+            finish(sessions)
         end,
     })
-    if job <= 0 then callback(merge({}, claude, limit)) end
+    if job <= 0 then finish({}) end
 end
 
 return M

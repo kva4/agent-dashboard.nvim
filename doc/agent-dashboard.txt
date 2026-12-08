@@ -23,6 +23,7 @@ See the project README for lazy.nvim setup and Claude/OpenCode reporter setup.
     require("agent_dashboard").setup({
       tmux = true,
       recent_limit = 10,
+      opencode_timeout = 5000, -- ms; Claude sessions show without waiting
       notifications = { enabled = true, macos = false },
     })
 

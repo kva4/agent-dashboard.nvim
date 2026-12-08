@@ -17,6 +17,7 @@ local saved = {}
 local resume_commands = { claude = "claude --resume ", opencode = "opencode --session " }
 local config = {
     recent_limit = 10,
+    opencode_timeout = 5000,
     -- "session": resume saved slots when an nvim session loads; "manual": only
     -- via :AgentDashboard restore; false: don't remember slots at all.
     restore = "session",
@@ -244,13 +245,23 @@ local function refresh_sessions()
         recent, recent_cwd = {}, cwd
         render()
     end
+    local function show(sessions)
+        recent = sessions
+        render()
+    end
     session_source.refresh(cwd, function(sessions)
         if generation ~= refresh_generation then return end
         refresh_pending = false
         if cwd ~= vim.fn.getcwd() then refresh_at = 0; return end
-        recent = sessions
-        render()
-    end, config)
+        show(sessions)
+    end, config, function(claude)
+        if generation ~= refresh_generation or cwd ~= vim.fn.getcwd() then return end
+        local sessions = vim.list_extend(vim.tbl_filter(function(session)
+            return session.harness ~= "claude"
+        end, recent), claude)
+        table.sort(sessions, function(a, b) return a.updated > b.updated end)
+        show(sessions)
+    end)
 end
 
 -- Slots belong to the loaded nvim session when there is one, so they come
