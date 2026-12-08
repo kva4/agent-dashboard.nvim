@@ -20,6 +20,7 @@ test("sub-agent requests block the owning session until all are resolved", async
   const source = (await readFile(new URL("../extras/opencode/agent-dashboard-tui.js", import.meta.url), "utf8"))
     .replace('import { Plugin } from "@opencode/plugin/tui";', 'const Plugin = { define: (plugin) => plugin };');
   const { default: plugin } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+  assert.equal(plugin.tui, undefined, "obsolete TUI API must not survive a merge");
   const sessions = new Map([
     ["main", { id: "main", directory }],
     ["child", { id: "child", parentID: "main" }],

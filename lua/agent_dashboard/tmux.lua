@@ -10,11 +10,12 @@ local setup_generation = 0
 local function tmux(args, callback)
     local command = { "tmux" }
     vim.list_extend(command, args)
-    vim.system(command, { text = true }, function(result)
+    local ok = pcall(vim.system, command, { text = true }, function(result)
         vim.schedule(function()
             callback(result.code == 0, (result.stdout or ""):gsub("%s+$", ""))
         end)
     end)
+    if not ok then callback(false, "") end
 end
 
 local function tmux_sync(args)
@@ -32,7 +33,7 @@ local function set_badge(target, badge, callback)
     end
 end
 
-local function install_formats(target, callback)
+local function install_formats(callback)
     local formats = { "window-status-format", "window-status-current-format" }
     local function install(index)
         local name = formats[index]
@@ -68,22 +69,27 @@ local function publish_current(badge, request)
                 end)
             end)
         end
+        local function claim_and_publish()
+            if request ~= generation then return end
+            tmux({ "set-option", "-w", "-t", target, owner_option, owner }, function(success)
+                if success and request == generation then
+                    window = target
+                    set_badge(target, badge, function(published)
+                        if published and request == generation then last_badge = badge end
+                    end)
+                end
+            end)
+        end
         if previous and previous ~= target then
             tmux({ "show-options", "-wqv", "-t", previous, owner_option }, function(ok, value)
-                if ok and value == owner and request == generation then
+                if request ~= generation then return end
+                if ok and value == owner then
                     set_badge(previous, "", function()
-                        tmux({ "set-option", "-wu", "-t", previous, owner_option }, function()
-                            if request ~= generation then return end
-                            tmux({ "set-option", "-w", "-t", target, owner_option, owner }, function(success)
-                                if success and request == generation then
-                                    window = target
-                                    set_badge(target, badge, function(published)
-                                        if published and request == generation then last_badge = badge end
-                                    end)
-                                end
-                            end)
-                        end)
+                        if request ~= generation then return end
+                        tmux({ "set-option", "-wu", "-t", previous, owner_option }, claim_and_publish)
                     end)
+                else
+                    claim_and_publish()
                 end
             end)
         else
@@ -107,7 +113,7 @@ function M.setup(id)
     current_window(function(target)
         if not target or setup_request ~= setup_generation then return end
         window = target
-        install_formats(target, function()
+        install_formats(function()
             if setup_request ~= setup_generation then return end
             tmux({ "set-option", "-w", "-t", target, owner_option, owner }, function()
                 if setup_request ~= setup_generation then return end

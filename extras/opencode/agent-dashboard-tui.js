@@ -17,12 +17,13 @@ function reporter() {
   let current;
   let heartbeat;
 
-  function write(state, session, turn, force = false) {
+  function write(state, session, turn, project, force = false) {
     if (!active) return;
-    if (!force && current?.state === state && current.session === session && current.turn === turn) return;
+    if (!force && current?.state === state && current.session === session && current.turn === turn && current.project === project) return;
     current = {
       slot, state, session, turn, agent: "opencode", time: Math.floor(Date.now() / 1000),
       pid: process.pid, heartbeat: true, owner,
+      ...(typeof project === "string" && path.isAbsolute(project) ? { project } : {}),
     };
     chain = chain.then(async () => {
       if (!current) return;
@@ -48,7 +49,7 @@ function reporter() {
   }
 
   heartbeat = setInterval(() => {
-    if (current) write(current.state, current.session, current.turn, true);
+    if (current) write(current.state, current.session, current.turn, current.project, true);
   }, 2000);
   heartbeat.unref?.();
 
@@ -92,8 +93,9 @@ function setup(api) {
   }
 
   function publish() {
-    if (selected) output.write(blockers.size ? "blocked" : state, selected, turns.get(selected) ?? 0);
-    else output.write("unknown", "none", 0);
+    if (selected) output.write(blockers.size ? "blocked" : state, selected, turns.get(selected) ?? 0,
+      api.data.session.get(selected)?.directory ?? process.cwd());
+    else output.write("unknown", "none", 0, process.cwd());
   }
 
   function reconcile() {

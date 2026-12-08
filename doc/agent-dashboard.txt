@@ -14,6 +14,7 @@ CONTENTS                                                  *agent-dashboard-conte
   3. Lua API ....................................... |agent-dashboard-api|
   4. Status reports ................................ |agent-dashboard-reports|
   5. Health ........................................ |agent-dashboard-health|
+  6. Topics ......................................... |agent-dashboard-topics|
 
 ===============================================================================
 1. SETUP                                                     *agent-dashboard-setup*
@@ -27,6 +28,14 @@ See the project README for lazy.nvim setup and Claude/OpenCode reporter setup.
       opencode_timeout = 5000, -- ms; local sessions show without waiting
       antigravity_timeout = 5000, -- ms; falls back to built-in Lua reader
       notifications = { enabled = true, macos = false },
+      capture_models = {
+        claude = "claude-sonnet-5-5", opencode = "openai/gpt-6.1-sol",
+        -- Optional overrides by capture kind and source harness:
+        -- antigravity = "gemini-4-neon-medium",
+        -- note = { claude = "sonnet", opencode = "anthropic/claude-sonnet-4-6" },
+        -- brief = { claude = "opus", opencode = "openai/gpt-6.1-sol" },
+      },
+      topics = { enabled = true, dir = vim.fn.stdpath("data") .. "/agent-dashboard/topics" },
     })
 
 ===============================================================================
@@ -35,10 +44,27 @@ See the project README for lazy.nvim setup and Claude/OpenCode reporter setup.
 :AgentDashboard [toggle]         Toggle the dashboard.
 :AgentDashboard open {N}         Open terminal slot N.
 :AgentDashboard add              Create a terminal slot.
-:AgentDashboard restore          Recreate slots saved for this session or directory.
+:AgentDashboard restore          Recreate slots saved for this directory.
 :AgentDashboard send [kind]      Send selection, file, or location context.
 :AgentDashboard hooks [target]   Print a hooks/reporter JSON snippet
                                   (claude, antigravity, antigravity-settings).
+:AgentDashboard topic [action]   Create, open, attach, or export a topic.
+:AgentDashboard note [topic]     Save the selection or range as a topic note.
+:AgentDashboard distill [topic] [focus...]
+                                  Open isolated note capture for the selected source.
+:AgentDashboard brief [topic] [focus...]
+                                  Open isolated brief-proposal capture.
+:AgentDashboard brief review|accept|reject [topic]
+                                  Review, accept, or reject a brief proposal.
+:AgentDashboard consolidate [topic]
+                                  Request note consolidation in the selected agent.
+:AgentDashboard consolidate review [topic]
+                                  Diff the current brief and its proposal.
+:AgentDashboard consolidate accept [topic]
+                                  Accept a reviewed brief proposal.
+:AgentDashboard consolidate reject [topic]
+                                  Reject a brief proposal.
+:AgentDashboard skills           Browse Claude Code and Antigravity skills.
 
 The send kinds are:
 
@@ -54,17 +80,31 @@ the specified lines.
 In a visual-mode Lua mapping, call send_context() directly to use the active
 selection rather than the previous visual marks.
 
-In the sidebar, |j| and |k| move between rows, |Enter| opens a slot or recent
-session, |a| adds a slot, |x| removes a slot or deletes a recent session after
-confirmation, |y| copies the session id of the
-row, |D| deletes the selected recent session after a confirmation, |?| opens
-key help, and |q| hides the dashboard.
+In the sidebar, |j| and |k| move between rows, |Enter| opens a slot, recent
+session, or topic brief, |a| adds a slot, |x| removes a slot or deletes a recent
+session after confirmation, |y| copies the session id of the row, and |t|
+attaches or detaches a topic on a slot. On a topic row,
+|n| browses notes and |D| opens note capture. On a recent session row, |D|
+deletes the session after confirmation.
+|c| on a slot opens capture from that source; on a topic it uses that destination
+and the currently selected source slot. |?| opens key help, and |q| hides the dashboard.
+|A| (Shift-A) accepts a pending brief proposal on a topic row or a completed brief
+capture/source-slot row. Review first with |r| on the capture result. Lowercase
+|a| still adds a terminal slot.
 
 Return from the sidebar to the active terminal with <Tab>, <C-l>, l, <Right>,
 or <C-w>l. These focus the terminal and enter terminal mode without opening the
 row under the cursor. From an agent terminal, <C-h> focuses the sidebar in
 terminal or normal mode; <Tab> and <C-w>h also do so in normal mode. Terminal-mode
 <Tab> is passed through to the agent for completion.
+
+Recent sessions belong to Neovim's current working directory and refresh when
+the dashboard opens and every 30 seconds while visible. OpenCode V2 discovery
+queries by directory through opencode api rather than the repository's project
+identity; older releases fall back to opencode session list. Antigravity
+discovery reads ~/.gemini/antigravity-cli (matching file:// workspace URIs
+across Linux, macOS, and Windows paths) via sqlite3, Python sqlite3, or a
+built-in pure-Lua fallback.
 
 ===============================================================================
 3. LUA API                                                  *agent-dashboard-api*
@@ -76,6 +116,12 @@ require("agent_dashboard").focus_list()        Focus the sidebar.
 require("agent_dashboard").cycle_slot(delta)   Move between terminal slots.
 require("agent_dashboard").status()            Return the current badge symbol.
 require("agent_dashboard").send_context(kind)  Send selection/file/location.
+require("agent_dashboard").attach_topic(n, id) Attach a topic to slot n; nil detaches.
+require("agent_dashboard").note(id, range)     Save selected text as a topic note.
+require("agent_dashboard").distill(id, focus)  Open isolated note capture.
+require("agent_dashboard").brief(id, focus)    Open isolated brief proposal capture.
+require("agent_dashboard").review_consolidation(id)
+                                               Open a brief proposal diff.
 require("agent_dashboard").claude_hook_path()  Return the Claude hook path.
 require("agent_dashboard").antigravity_reporter_path()
                                                Return the Antigravity reporter path.
@@ -122,12 +168,100 @@ extras/antigravity/agent-dashboard-report.lua, executed via headless Neovim
 :AgentDashboard hooks antigravity-settings into
 ~/.gemini/antigravity-cli/settings.json for live status (including blocked
 tool confirmations and live titles), and optionally merge
-:AgentDashboard hooks antigravity into ~/.gemini/config/hooks.json.
+:AgentDashboard hooks antigravity into ~/.gemini/config/hooks.json for native
+SessionStart topic brief delivery.
 
 ===============================================================================
 5. HEALTH                                                  *agent-dashboard-health*
 
 Run |:checkhealth| agent_dashboard to check command availability and whether the
 Claude Code, OpenCode, and Antigravity reporters are configured.
+
+===============================================================================
+6. TOPICS                                                  *agent-dashboard-topics*
+
+Topics are Markdown folders stored under stdpath("data") .. "/agent-dashboard/topics"
+by default. A topic contains topic.md metadata, brief.md, and dated notes in
+notes/. Topic metadata uses a small YAML subset: scalar fields, project lists,
+and a one-level source map in note frontmatter. Creating a topic associates it
+with the current working directory; edit topic.md to add or remove project roots.
+
+:AgentDashboard topic new {id}             Create and open a topic.
+:AgentDashboard topic open [id]            Open a brief, or choose one.
+:AgentDashboard topic list                 Choose a topic and open its brief.
+:AgentDashboard topic attach {id}          Attach to the current slot.
+:AgentDashboard topic detach               Detach from the current slot.
+:AgentDashboard topic export-skill {id} [target]
+                                           Export a Claude or Antigravity skill.
+
+Each slot supports one topic. Attachments last for the current Neovim process.
+Capture requires an idle, reported Claude Code, OpenCode, or Antigravity session. Press <M-c>
+in its agent terminal (default keys.capture; configurable), or use the dashboard
+capture action. Choose a topic, optional focus, and Save findings or Propose
+brief. In the capture popup, |f| edits the optional focus text directly.
+Enter/Space activates the field under the cursor, including after arrow-key or
+mouse navigation. |n| (or Enter on New topic) prompts for a new topic
+ID: lowercase letters, numbers, and hyphens. It selects the new topic as the
+capture destination and associates it with the source session's project without
+changing the slot's attachment. Then |s| saves findings or |b| proposes a brief.
+The popup also shows Notes model and Brief model. |m| selects the note model and
+|M| (Shift-M) selects the brief model; Tab/Enter activates either field. Pick a
+configured/recently used model, Enter model ID… for another model, or Use
+configured default to return to the setup setting. OpenCode IDs use
+provider/model (optionally #variant in V2); Claude accepts an alias or full
+model ID; Antigravity accepts model IDs listed by `agy models`.
+The additional model request runs separately; no prompt is pasted into
+the source terminal and nothing is submitted there. Save findings writes a
+distinct note with project/session provenance. Propose brief is session-based,
+distinct from note consolidation, and must be reviewed and explicitly accepted
+or rejected. Capture is not run automatically after a turn.
+OpenCode V2 uses an authenticated private server and transient generation on a
+disposable fork, not an agent tool loop. Capture model selection changes only
+the helper, never the source conversation; V2 also supports #variant suffixes.
+Legacy V1 capture remains supported and requires curl.
+Notes have a short lead and a session-shaped body; briefs orient future sessions
+with durable facts, decisions, constraints, status, and pointers to details.
+
+Set capture_models.claude, capture_models.opencode, and optionally
+capture_models.antigravity in setup() to choose the shared model for note and
+brief capture by source harness. To choose separate models, set
+capture_models.note.{harness} for Save findings and
+capture_models.brief.{harness} for Propose brief, where {harness} is claude,
+opencode, or antigravity. Kind-specific values override the shared harness
+setting; omitted values fall back to it. Existing configurations remain valid.
+Restart Neovim after changing setup configuration.
+
+The popup preselects the last model used independently for notes/briefs and
+each harness (Claude, OpenCode, Antigravity). Before first use, it selects the
+configured default. Preferences are saved only when capture starts, not when a
+selection is edited or cancelled, and survive Neovim restarts. They are stored
+in capture_dir/model-history.json; capture_dir defaults to
+stdpath("state") .. "/agent-dashboard/capture".
+
+Claude accepts a model alias or full model ID; OpenCode requires a provider/model
+identifier available in your configured providers; Antigravity accepts model IDs
+from `agy models` (or uses `agy`'s active default when omitted). Shared defaults
+are claude-sonnet-5-5 for Claude and openai/gpt-6.1-sol for OpenCode.
+Consolidation uses the model in the selected agent terminal.
+
+The sidebar reports capture state. While active, |X| cancels. Failed results
+offer |o| open, |R| retry, and |d| dismiss; complete results offer |o| open,
+|r| review, |A| accept a brief proposal, and |d| dismiss. Acceptance saves any
+edited proposal buffer, promotes it to brief.md, opens the accepted brief, and
+dismisses the matching completed capture result. Cancelled results can be
+dismissed. If the source slot disappears, the latest capture is listed in the
+orphan section. Known
+journaled helpers are filtered from recent sessions, and cleanup is retried at
+startup; the plugin does not guess helper identity by recency. If saving the
+topic file fails, generated text is retained at a durable local recovery path
+before deleting the helper. A successful save and a cleanup problem are displayed
+separately. OpenCode generates fork IDs server-side: a crash before its fork
+response is journaled can leave an unidentified helper. That case is reported
+explicitly; the plugin never guesses which session to delete.
+
+Legacy distill/brief prompt-pasting commands and settings are not this capture
+workflow and may be unsupported.
+
+See docs/design/topics.md for the full workflow, metadata format, and options.
 
  vim:tw=78:ts=8:ft=help:norl:

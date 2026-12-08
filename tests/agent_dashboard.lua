@@ -24,16 +24,49 @@ vim.fn.executable = function(name)
     if name == "opencode" then return 1 end
     return executable(name)
 end
+local list_mode, list_calls = "v2", {}
 vim.fn.jobstart = function(args, opts)
-    assert(vim.deep_equal(vim.list_slice(args, 1, 6), { "opencode", "session", "list", "--format", "json", "--max-count" }))
-    assert(args[7] == "10" or args[7] == "20")
+    list_calls[#list_calls + 1] = args
+    local api = args[2] == "api"
+    if api then
+        assert(#args == 11 and vim.deep_equal(vim.list_slice(args, 1, 10), { "opencode", "api", "session.list",
+            "--param", "directory=" .. opts.cwd, "--param", "parentID=null", "--param", "order=desc", "--param" }))
+        assert(args[11] == "limit=10" or args[11] == "limit=20")
+    else
+        assert(vim.deep_equal(vim.list_slice(args, 1, 6), { "opencode", "session", "list", "--format", "json", "--max-count" }))
+        assert(args[7] == "10" or args[7] == "20")
+    end
+    if list_mode == "spawn-failed" then return -1 end
     local request_cwd = opts.cwd
     vim.schedule(function()
-        local entries = request_cwd == cwd and {
+        if api and list_mode == "legacy" then opts.on_exit(1, 1); return end
+        if api and list_mode == "invalid" then opts.on_stdout(1, { "not JSON" }); opts.on_exit(1, 0); return end
+        if api and list_mode == "bad-envelope" then opts.on_stdout(1, { '{"data":false}' }); opts.on_exit(1, 0); return end
+        if list_mode == "failed" then opts.on_exit(1, 1); return end
+        local entries = request_cwd == cwd and list_mode ~= "empty" and {
             { id = "ses_recent", title = "OpenCode conversation", updated = os.time() * 1000 + 1000, directory = cwd },
             { id = "ses_elsewhere", updated = os.time() * 1000 + 2000, directory = "/elsewhere" },
         } or {}
-        opts.on_stdout(1, { vim.json.encode(entries) })
+        if api then
+            for _, entry in ipairs(entries) do
+                entry.location, entry.time = { directory = entry.directory }, { updated = entry.updated }
+                entry.directory, entry.updated = nil, nil
+            end
+            if #entries > 0 then
+                vim.list_extend(entries, {
+                    { id = "ses_child", parentID = "ses_recent", location = { directory = cwd }, time = { updated = os.time() * 1000 + 3000 } },
+                    { id = "invalid", location = { directory = cwd }, time = { updated = 1 } },
+                    { id = "ses_badtime", location = { directory = cwd }, time = { updated = "bad" } },
+                    { id = "ses_badlocation", location = "bad", time = { updated = 1 } },
+                    { id = "ses_missingtime", location = { directory = cwd } },
+                    false,
+                })
+            end
+            opts.on_stdout(1, { vim.json.encode({ data = entries, cursor = { next = vim.NIL, previous = vim.NIL } }) })
+        else
+            -- The V2 project-scoped CLI can return nothing even when directory-scoped sessions exist.
+            opts.on_stdout(1, { vim.json.encode(list_mode == "v2" and {} or entries) })
+        end
         opts.on_exit(1, 0)
     end)
     return 1
@@ -44,6 +77,7 @@ source.refresh(cwd, function(sessions) result = sessions end)
 assert(vim.wait(1000, function() return result ~= nil end))
 assert(#result == 3)
 assert(result[1].harness == "opencode" and result[1].id == "ses_recent")
+assert(#list_calls == 1 and list_calls[1][2] == "api", "V2 discovery queries by directory, not project identity")
 local claude = {}
 for _, session in ipairs(result) do if session.harness == "claude" then claude[session.id] = session end end
 assert(claude[uuid].title == "Claude conversation")
@@ -117,6 +151,23 @@ source.refresh(cwd, function(sessions) limited = sessions end, { recent_limit = 
 assert(vim.wait(1000, function() return limited ~= nil end))
 assert(#limited == 1 and limited[1].id == "ses_recent")
 
+-- Older OpenCode releases still use their flat CLI output; failed or malformed
+-- API calls fall back, but a valid empty V2 response must not trigger a second query.
+for _, mode in ipairs({ "legacy", "invalid", "bad-envelope", "empty", "failed", "spawn-failed" }) do
+    list_mode, list_calls = mode, {}
+    local refreshed
+    source.refresh(cwd, function(sessions) refreshed = sessions end, { claude_projects = root })
+    assert(vim.wait(1000, function() return refreshed ~= nil end))
+    assert(#list_calls == (mode == "empty" and 1 or 2))
+    local found = false
+    for _, session in ipairs(refreshed) do
+        if session.id == "ses_recent" then found = session.updated > 0 and session.title == "OpenCode conversation" end
+    end
+    assert(found == (mode == "legacy" or mode == "invalid" or mode == "bad-envelope"), mode)
+    assert(#refreshed >= 3, "OpenCode failures do not hide Claude sessions")
+end
+list_mode = "v2"
+
 -- A hanging `opencode` must not hide Claude sessions.
 do
     local hung_job, stopped, partial, final, calls = 4242, nil, nil, 0, 0
@@ -182,6 +233,35 @@ if vim.fn.executable("jq") == 1 then
     assert(vim.v.shell_error == 0)
     report = vim.json.decode(table.concat(vim.fn.readfile(report_path), "\n"))
     assert(report.turn == 4)
+
+    -- Attachment delivery warns about stale knowledge and reports actual truncation.
+    local topic_dir = report_dir .. "/topic with spaces"
+    local brief_path = topic_dir .. "/brief.md"
+    vim.fn.mkdir(topic_dir, "p")
+    vim.fn.writefile({ "Reporter topic", topic_dir, "2" }, report_dir .. "/777.topic")
+    local function start_with_brief(lines, binary)
+        vim.fn.writefile(lines, brief_path, binary and "b" or "")
+        local output = vim.fn.system({ "bash", reporter, "start" }, payload)
+        assert(vim.v.shell_error == 0, output)
+        assert(output:find('You are working on the topic "Reporter topic".', 1, true))
+        assert(output:find("it may be stale, so verify claims against the code", 1, true))
+        assert(output:find("tell the user when a claim looks outdated", 1, true))
+        assert(output:find(topic_dir .. "/notes", 1, true))
+        assert(output:find("the task instead of all of them up front", 1, true))
+        return output
+    end
+    local output = start_with_brief({ "# Reporter brief", "Kept finding", "Hidden finding" }, true)
+    assert(output:find("# Reporter brief\nKept finding\n", 1, true))
+    assert(not output:find("Hidden finding", 1, true))
+    assert(output:find("(Brief truncated at 2 lines. Read " .. brief_path .. " for the rest.)", 1, true))
+    for _, binary in ipairs({ false, true }) do
+        output = start_with_brief({ "# Reporter brief", "Last finding" }, binary)
+        assert(output:find("# Reporter brief\nLast finding\n", 1, true))
+        assert(not output:find("Brief truncated", 1, true), "an exact-limit brief must not claim truncation")
+    end
+    output = start_with_brief({ "Only one line" }, true)
+    assert(output:find("Only one line\n", 1, true) and not output:find("Brief truncated", 1, true))
+
     vim.fn.system({ "bash", reporter, "unknown" }, payload)
     assert(vim.v.shell_error ~= 0)
     vim.env.NVIM_AGENT_DASHBOARD_DIR, vim.env.NVIM_AGENT_SLOT = previous_dir, previous_slot
@@ -259,7 +339,7 @@ package.loaded["agent_dashboard.sessions"] = {
     end,
 }
 local dashboard = require("agent_dashboard")
-dashboard.setup({ tmux = false, restore = false, keys = { next = "<M-n>" } })
+dashboard.setup({ tmux = false, restore = false, topics = false, keys = { next = "<M-n>" } })
 local original_executable = vim.fn.executable
 vim.fn.executable = function(name)
     if name == "claude" or name == "opencode" then return 1 end
@@ -348,6 +428,34 @@ for _, key in ipairs({ "<Tab>", "<C-w>h", "<C-w><C-h>" }) do
     vim.cmd("stopinsert")
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(key, true, false, true), "xt", false)
     assert(vim.api.nvim_get_current_win() == sidebar_win, key)
+end
+
+-- Pressing ? opens help without hiding the dashboard, and q returns to the sidebar.
+vim.api.nvim_feedkeys("?", "xt", false)
+local help_win = vim.api.nvim_get_current_win()
+assert(help_win ~= sidebar_win and vim.api.nvim_win_is_valid(sidebar_win), "help popup must not hide the dashboard")
+vim.api.nvim_feedkeys("q", "xt", false)
+assert(not vim.api.nvim_win_is_valid(help_win) and vim.api.nvim_win_is_valid(sidebar_win))
+assert(vim.api.nvim_get_current_win() == sidebar_win, "closing help returns focus to sidebar")
+
+-- Command completion covers top-level subcommands and hook/send options.
+do
+    local cmds = require("agent_dashboard.commands")
+    local top = cmds.complete("", "AgentDashboard ")
+    assert(vim.tbl_contains(top, "toggle") and vim.tbl_contains(top, "hooks") and vim.tbl_contains(top, "topic"))
+    local hooks_comp = cmds.complete("anti", "AgentDashboard hooks anti")
+    assert(vim.tbl_contains(hooks_comp, "antigravity") and vim.tbl_contains(hooks_comp, "antigravity-settings"))
+    assert(vim.deep_equal(cmds.complete("loc", "AgentDashboard send loc"), { "location" }))
+end
+
+-- Invalid or excessive slot indices are rejected cleanly without creating runaway slots.
+do
+    local state = require("agent_dashboard.state")
+    local before_count = #state.slots
+    dashboard.toggle_slot(0)
+    dashboard.toggle_slot(-2)
+    dashboard.toggle_slot(100000)
+    assert(#state.slots == before_count, "out-of-range toggle_slot must not allocate slots")
 end
 
 -- x deletes a recent session, with confirmation, and refreshes the sidebar.
@@ -507,7 +615,7 @@ local owner_file, badge_file = tmux_root .. "/owner", tmux_root .. "/badge"
 vim.fn.writefile({
     "#!/bin/sh",
     'printf "%s\\n" "$*" >> "$TMUX_TEST_LOG"',
-    'if [ "$1" = "display-message" ]; then printf "@42\\n"; exit 0; fi',
+    'if [ "$1" = "display-message" ]; then printf "%s\\n" "${TMUX_TEST_WINDOW:-@42}"; exit 0; fi',
     'if [ "$1" = "show-options" ]; then',
     '  case " $* " in',
     '    *" window-status-format "*|*" window-status-current-format "*) printf "#I #W\\n" ;;',
@@ -558,9 +666,31 @@ first_tmux.teardown()
 assert(table.concat(vim.fn.readfile(owner_file), "") == "owner-two") -- Non-owner cleanup is ignored.
 second_tmux.teardown()
 assert(vim.fn.filereadable(owner_file) == 0 and vim.fn.filereadable(badge_file) == 0)
+
+-- Moving a pane into a new window claims ownership even when the previous window was unowned/closed.
+local moved_tmux = assert(loadfile(vim.fn.getcwd() .. "/lua/agent_dashboard/tmux.lua"))()
+vim.env.TMUX_TEST_WINDOW = "@42"
+moved_tmux.setup("owner-moved")
+assert(vim.wait(3000, function()
+    return vim.fn.filereadable(owner_file) == 1
+        and table.concat(vim.fn.readfile(owner_file), "") == "owner-moved"
+end))
+vim.fn.writefile({ "other-owner" }, owner_file) -- Simulate another instance taking over @42.
+vim.env.TMUX_TEST_WINDOW = "@99"
+moved_tmux.publish("●")
+assert(vim.wait(3000, function()
+    return vim.fn.filereadable(owner_file) == 1
+        and table.concat(vim.fn.readfile(owner_file), "") == "owner-moved"
+        and vim.fn.filereadable(badge_file) == 1
+        and table.concat(vim.fn.readfile(badge_file), "") == "●"
+end))
+moved_tmux.teardown()
+vim.env.TMUX_TEST_WINDOW = nil
+
 local tmux_calls = table.concat(vim.fn.readfile(tmux_log), "\n")
 assert(tmux_calls:find("set%-option %-wu %-t @42 @nvim_agent_status"))
 assert(tmux_calls:find("set%-option %-wu %-t @42 @nvim_agent_owner"))
+assert(tmux_calls:find("set%-option %-w %-t @99 @nvim_agent_owner owner%-moved"))
 vim.env.TMUX, vim.env.TMUX_PANE, vim.env.PATH = tmux_env, pane_env, path_env
 vim.env.TMUX_TEST_LOG, vim.env.TMUX_TEST_OWNER, vim.env.TMUX_TEST_BADGE = nil, nil, nil
 vim.fn.delete(tmux_root, "rf")
