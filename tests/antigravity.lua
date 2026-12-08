@@ -181,6 +181,23 @@ for _, backend in ipairs(backends) do
         backend .. ": " .. vim.inspect(win_list))
 end
 
+-- Async partial refresh reports only the refreshed harnesses so Antigravity sessions do not flicker.
+if db_created and (orig_exec("sqlite3") == 1 or orig_exec("python3") == 1) then
+    local partials, final_list = {}, nil
+    sessions.refresh(project, function(res) final_list = res end, {
+        claude_projects = root .. "/no-claude",
+        antigravity_dir = agy_dir,
+        antigravity_backend = orig_exec("sqlite3") == 1 and "sqlite3" or "python",
+    }, function(list, refreshed)
+        partials[#partials + 1] = { list = list, refreshed = refreshed }
+    end)
+    assert(vim.wait(3000, function() return final_list ~= nil end))
+    assert(#partials >= 1 and partials[1].refreshed and partials[1].refreshed.claude == true
+        and not partials[1].refreshed.antigravity,
+        "initial partial must not mark in-flight antigravity as refreshed: " .. vim.inspect(partials))
+    assert(#final_list == 2)
+end
+
 -- Session deletion via `agy conversations clean --yes <id>`, including skipped-active handling.
 do
     local orig_system = vim.system
@@ -285,9 +302,21 @@ do
     }), slot_env)
     assert(out.code == 0 and read_state().state == "blocked")
 
-    -- Transition blocked -> idle increments turn once; repeated idle does not increment again.
+    -- `thinking` reports working; `reviewing` (unreviewed /plan artifacts at the prompt) reports idle
+    -- unless tool_confirmation_pending is true.
     out = run_reporter("status", vim.json.encode({
-        conversation_id = id_windows, agent_state = "idle",
+        conversation_id = id_windows, agent_state = "thinking",
+    }), slot_env)
+    assert(out.code == 0 and read_state().state == "working")
+    out = run_reporter("status", vim.json.encode({
+        conversation_id = id_windows, agent_state = "reviewing", tool_confirmation_pending = true,
+    }), slot_env)
+    assert(out.code == 0 and read_state().state == "blocked")
+
+    -- Transition blocked -> idle (including reviewing without confirmation) increments turn once;
+    -- repeated idle does not increment again.
+    out = run_reporter("status", vim.json.encode({
+        conversation_id = id_windows, agent_state = "reviewing",
     }), slot_env)
     assert(out.code == 0)
     st = read_state()

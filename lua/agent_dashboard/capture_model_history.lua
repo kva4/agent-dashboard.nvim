@@ -1,25 +1,17 @@
 -- Model preferences are independent of helper ownership and capture output.
 local M = {}
+local harnesses = require("agent_dashboard.harnesses")
+local fs = require("agent_dashboard.fs")
 local path, last, recent
-local harnesses, kinds = { "claude", "opencode", "antigravity" }, { "note", "brief" }
+local kinds = { "note", "brief" }
 
-function M.validate(harness, model)
-    if model == nil then return true end
-    if type(model) ~= "string" or vim.trim(model) == "" then
-        return nil, "Capture model must be a non-empty string"
-    end
-    if harness == "opencode" and not model:match("^[^/]+/.+$") then
-        return nil, "OpenCode capture model must use provider/model format"
-    end
-    return true
-end
+M.validate = harnesses.validate_model
 
 function M.setup(filename)
     path, last, recent = filename, {}, {}
-    if vim.fn.filereadable(path) ~= 1 then return end
-    local ok, data = pcall(function() return vim.json.decode(table.concat(vim.fn.readfile(path), "\n")) end)
-    if not ok or type(data) ~= "table" or data.schema ~= 1 then return end
-    for _, harness in ipairs(harnesses) do
+    local data = fs.read_json(path)
+    if not data or data.schema ~= 1 then return end
+    for _, harness in ipairs(harnesses.ORDER) do
         last[harness], recent[harness] = {}, {}
         local saved = type(data.last) == "table" and data.last[harness]
         for _, kind in ipairs(kinds) do
@@ -43,7 +35,9 @@ function M.choices(harness) return vim.deepcopy(recent and recent[harness] or {}
 
 function M.remember(harness, kind, model)
     if not path then return true end
-    if not vim.tbl_contains(harnesses, harness) or not vim.tbl_contains(kinds, kind) then return nil, "Invalid capture model preference" end
+    if not harnesses.is_known(harness) or not vim.tbl_contains(kinds, kind) then
+        return nil, "Invalid capture model preference"
+    end
     local valid, err = M.validate(harness, model)
     if not valid then return nil, err end
     last[harness] = last[harness] or {}
@@ -57,20 +51,7 @@ function M.remember(harness, kind, model)
         recent[harness] = models
     end
     local text = vim.json.encode({ schema = 1, last = last, recent = recent })
-    local temporary = path .. ".tmp." .. vim.fn.getpid()
-    local fd, open_err = vim.uv.fs_open(temporary, "w", 384)
-    if not fd then return nil, open_err end
-    local written, write_err = vim.uv.fs_write(fd, text, 0)
-    local synced, sync_err
-    if written == #text then synced, sync_err = vim.uv.fs_fsync(fd) end
-    local closed, close_err = vim.uv.fs_close(fd)
-    if written ~= #text or not synced or not closed then
-        vim.uv.fs_unlink(temporary)
-        return nil, write_err or sync_err or close_err or "Incomplete model preference write"
-    end
-    local renamed, rename_err = vim.uv.fs_rename(temporary, path)
-    if not renamed then vim.uv.fs_unlink(temporary); return nil, rename_err end
-    return true
+    return fs.write_atomic(path, text)
 end
 
 return M

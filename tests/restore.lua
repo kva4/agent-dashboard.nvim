@@ -70,6 +70,30 @@ assert(vim.wait(3000, function()
 end))
 assert(store.load(cwd)[1].session == next_uuid) -- The cwd list is left alone.
 
+-- Restoring multiple slots when an earlier slot has an attached topic must not
+-- overwrite/truncate the saved slots list on disk for subsequent slots.
+do
+    local multi_key = vim.fn.tempname() .. "/MultiSession.vim"
+    local topics_dir = vim.fn.tempname() .. "/topics"
+    local topics = require("agent_dashboard.topics")
+    local cfg = require("agent_dashboard.config")
+    topics.setup({ dir = topics_dir })
+    cfg.get().topics.enabled = true
+    assert(topics.create("restore-topic", { title = "Restore topic" }))
+    local topic_uuid = "22345678-1234-1234-1234-123456789abc"
+    local second_uuid = "32345678-1234-1234-1234-123456789abc"
+    store.save(multi_key, {
+        { agent = "claude", session = topic_uuid, cwd = cwd, topic = "restore-topic", title = "With topic" },
+        { agent = "claude", session = second_uuid, cwd = cwd, title = "Without topic" },
+    })
+    vim.v.this_session = multi_key
+    assert(dashboard.restore() == 2)
+    local persisted = store.load(multi_key)
+    assert(#persisted == 2 and persisted[1].session == topic_uuid and persisted[2].session == second_uuid,
+        "restoring a topic-attached slot must not wipe subsequent saved slots: " .. vim.inspect(persisted))
+    vim.fn.delete(topics_dir, "rf")
+end
+
 vim.fn.executable, vim.api.nvim_chan_send = executable, chan_send
 vim.fn.delete(slots_dir, "rf")
 vim.cmd("qa!")

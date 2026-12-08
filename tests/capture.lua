@@ -80,6 +80,23 @@ assert(not claude.parse(vim.json.encode({ session_id = "wrong", result = "A note
 local parsed = assert(claude.parse(vim.json.encode({ session_id = helper, result = "A note" }), helper))
 assert(parsed.text == "A note")
 
+-- Claude helper_path respects custom `claude_projects` directories.
+do
+    local custom_claude_root = root .. "/custom-claude-projects"
+    local slug_dir = custom_claude_root .. "/" .. (vim.uv.fs_realpath(project) or project):gsub("[^%w%-]", "-")
+    vim.fn.mkdir(slug_dir, "p")
+    local custom_helper = "11111111-2222-4333-8444-555555555555"
+    local helper_file = slug_dir .. "/" .. custom_helper .. ".jsonl"
+    vim.fn.writefile({ "{}" }, helper_file)
+    local custom_req = vim.deepcopy(claude_request)
+    custom_req.claude_projects = custom_claude_root
+    local found_path = claude.helper_path(custom_req, custom_helper)
+    assert(found_path == helper_file, "expected custom claude_projects helper path, got: " .. tostring(found_path))
+    local cleaned
+    claude.cleanup(custom_req, custom_helper, function(ok) cleaned = ok end)
+    assert(cleaned == true and vim.fn.filereadable(helper_file) == 0)
+end
+
 local oc = require("agent_dashboard.capture.opencode")
 local _, oc_env = oc.command(request, "safe prompt")
 assert(oc_env.NVIM_AGENT_SLOT == nil and oc_env.NVIM_AGENT_TOPIC_DIR == nil and oc_env.NVIM == nil)
@@ -505,6 +522,43 @@ do
     assert(capture.current().cleanup_error
         and capture.current().cleanup_error:find("identity cannot be verified", 1, true),
         vim.inspect(capture.current()))
+    assert(capture.current().request.source.slot_id == nil, "reconciled records must not steal another session's slot_id")
+    -- Dismissing an unverifiable fork-pending record persists dismissal so it never resurfaces.
+    assert(capture.dismiss())
+    assert(#capture.cleanup_pending() == 0)
+    capture.setup({ dir = dir, adapters = { opencode = lost } })
+    vim.wait(30)
+    assert(capture.current() == nil and #capture.cleanup_pending() == 0)
+end
+
+-- Already-failed records from an earlier session do not clutter a new session's UI,
+-- while records owned by another live Neovim process are left completely untouched.
+do
+    local dir = root .. "/journal-cross-session"
+    vim.fn.mkdir(dir, "p")
+    local id_failed = string.rep("1", 32)
+    local id_live = string.rep("2", 32)
+    vim.fn.writefile({ vim.json.encode({
+        schema = 1, workflow = "agent-dashboard-capture-v1", id = id_failed,
+        owner_pid = 99999999, slot_id = 101, harness = "opencode", source_id = "ses_original",
+        project = project, topic_id = "capture-test", kind = "brief",
+        state = "failed", fork_pending = true, cleanup_done = false, error = "prior failure",
+    }) }, dir .. "/" .. id_failed .. ".json")
+    -- Simulate another live Neovim process via a distinct live PID (parent PID if > 0 and ~= self).
+    local other_live_pid = vim.uv.os_getppid and vim.uv.os_getppid() or 1
+    if other_live_pid == vim.fn.getpid() or other_live_pid <= 0 then other_live_pid = 1 end
+    vim.fn.writefile({ vim.json.encode({
+        schema = 1, workflow = "agent-dashboard-capture-v1", id = id_live,
+        owner_pid = other_live_pid, slot_id = 101, harness = "opencode", source_id = "ses_original",
+        project = project, topic_id = "capture-test", kind = "note",
+        state = "capturing", helper_id = "ses_live_helper",
+    }) }, dir .. "/" .. id_live .. ".json")
+    local a = adapter({ record_result = true })
+    if capture.current() then capture.dismiss() end
+    capture.setup({ dir = dir, adapters = { opencode = a } })
+    vim.wait(50)
+    assert(capture.current() == nil, "already-failed or live-other-session captures must not populate current()")
+    assert(a.record_cleanup_count == nil, "must not clean up a capture owned by another live Neovim process")
 end
 
 -- Journal output write failure falls back to a durable data-directory recovery

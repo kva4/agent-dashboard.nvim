@@ -156,6 +156,22 @@ assert(#diagnostics > 12 and vim.api.nvim_win_get_height(diagnostics_win) <= vim
 assert(not vim.bo[diagnostics_buf].modifiable and ui.owns_window(diagnostics_win))
 vim.api.nvim_feedkeys("q", "xt", false)
 assert(not vim.api.nvim_win_is_valid(diagnostics_win) and not ui.owns_window(diagnostics_win))
+assert(not vim.api.nvim_buf_is_valid(diagnostics_buf), "closing diagnostics wipes its scratch buffer")
+-- Closing diagnostics via nvim_win_close (e.g. :q) must also clear owns_window and wipe the buffer.
+assert(ui.action("error"))
+local close_win, close_buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+assert(ui.owns_window(close_win))
+vim.api.nvim_win_close(close_win, true)
+assert(not ui.owns_window(close_win) and not vim.api.nvim_buf_is_valid(close_buf))
+-- Review on a failed/unsaved brief capture must report no saved output rather than succeeding.
+do
+    local saved_req = job.request
+    job.request = { kind = "brief", topic_id = "alpha", source = { session = "session-a", slot_id = 1 } }
+    job.path, job.recovery_path = nil, nil
+    local rev_ok, rev_err = ui.action("review")
+    assert(not rev_ok and rev_err == "Capture has no saved output yet", tostring(rev_err))
+    job.request = saved_req
+end
 job.error, job.cleanup_error = original_error, nil
 job.state = "complete"
 assert(vim.deep_equal(ui.row_items(), { "open", "dismiss" }))

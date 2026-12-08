@@ -119,11 +119,11 @@ if action == "status" then
         or (prev_session == session and prev_title or nil)
 
     local agent_state = type(data.agent_state) == "string" and data.agent_state:lower() or ""
-    if data.tool_confirmation_pending == true or agent_state == "reviewing" or agent_state == "authenticating" then
+    if data.tool_confirmation_pending == true or agent_state == "authenticating" then
         state = "blocked"
-    elseif agent_state == "working" or agent_state == "tool_use" then
+    elseif agent_state == "working" or agent_state == "tool_use" or agent_state == "thinking" then
         state = "working"
-    elseif agent_state == "idle" or agent_state == "error" or agent_state == "initializing" then
+    elseif agent_state == "idle" or agent_state == "reviewing" or agent_state == "error" or agent_state == "initializing" then
         state = "idle"
     else
         state = "unknown"

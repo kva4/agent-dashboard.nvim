@@ -430,6 +430,34 @@ for _, key in ipairs({ "<Tab>", "<C-w>h", "<C-w><C-h>" }) do
     assert(vim.api.nvim_get_current_win() == sidebar_win, key)
 end
 
+-- Pressing ? opens help without hiding the dashboard, and q returns to the sidebar.
+vim.api.nvim_feedkeys("?", "xt", false)
+local help_win = vim.api.nvim_get_current_win()
+assert(help_win ~= sidebar_win and vim.api.nvim_win_is_valid(sidebar_win), "help popup must not hide the dashboard")
+vim.api.nvim_feedkeys("q", "xt", false)
+assert(not vim.api.nvim_win_is_valid(help_win) and vim.api.nvim_win_is_valid(sidebar_win))
+assert(vim.api.nvim_get_current_win() == sidebar_win, "closing help returns focus to sidebar")
+
+-- Command completion covers top-level subcommands and hook/send options.
+do
+    local cmds = require("agent_dashboard.commands")
+    local top = cmds.complete("", "AgentDashboard ")
+    assert(vim.tbl_contains(top, "toggle") and vim.tbl_contains(top, "hooks") and vim.tbl_contains(top, "topic"))
+    local hooks_comp = cmds.complete("anti", "AgentDashboard hooks anti")
+    assert(vim.tbl_contains(hooks_comp, "antigravity") and vim.tbl_contains(hooks_comp, "antigravity-settings"))
+    assert(vim.deep_equal(cmds.complete("loc", "AgentDashboard send loc"), { "location" }))
+end
+
+-- Invalid or excessive slot indices are rejected cleanly without creating runaway slots.
+do
+    local state = require("agent_dashboard.state")
+    local before_count = #state.slots
+    dashboard.toggle_slot(0)
+    dashboard.toggle_slot(-2)
+    dashboard.toggle_slot(100000)
+    assert(#state.slots == before_count, "out-of-range toggle_slot must not allocate slots")
+end
+
 -- x deletes a recent session, with confirmation, and refreshes the sidebar.
 local confirm = vim.fn.confirm
 vim.fn.confirm = function() return 2 end
@@ -587,7 +615,7 @@ local owner_file, badge_file = tmux_root .. "/owner", tmux_root .. "/badge"
 vim.fn.writefile({
     "#!/bin/sh",
     'printf "%s\\n" "$*" >> "$TMUX_TEST_LOG"',
-    'if [ "$1" = "display-message" ]; then printf "@42\\n"; exit 0; fi',
+    'if [ "$1" = "display-message" ]; then printf "%s\\n" "${TMUX_TEST_WINDOW:-@42}"; exit 0; fi',
     'if [ "$1" = "show-options" ]; then',
     '  case " $* " in',
     '    *" window-status-format "*|*" window-status-current-format "*) printf "#I #W\\n" ;;',
@@ -638,9 +666,31 @@ first_tmux.teardown()
 assert(table.concat(vim.fn.readfile(owner_file), "") == "owner-two") -- Non-owner cleanup is ignored.
 second_tmux.teardown()
 assert(vim.fn.filereadable(owner_file) == 0 and vim.fn.filereadable(badge_file) == 0)
+
+-- Moving a pane into a new window claims ownership even when the previous window was unowned/closed.
+local moved_tmux = assert(loadfile(vim.fn.getcwd() .. "/lua/agent_dashboard/tmux.lua"))()
+vim.env.TMUX_TEST_WINDOW = "@42"
+moved_tmux.setup("owner-moved")
+assert(vim.wait(3000, function()
+    return vim.fn.filereadable(owner_file) == 1
+        and table.concat(vim.fn.readfile(owner_file), "") == "owner-moved"
+end))
+vim.fn.writefile({ "other-owner" }, owner_file) -- Simulate another instance taking over @42.
+vim.env.TMUX_TEST_WINDOW = "@99"
+moved_tmux.publish("●")
+assert(vim.wait(3000, function()
+    return vim.fn.filereadable(owner_file) == 1
+        and table.concat(vim.fn.readfile(owner_file), "") == "owner-moved"
+        and vim.fn.filereadable(badge_file) == 1
+        and table.concat(vim.fn.readfile(badge_file), "") == "●"
+end))
+moved_tmux.teardown()
+vim.env.TMUX_TEST_WINDOW = nil
+
 local tmux_calls = table.concat(vim.fn.readfile(tmux_log), "\n")
 assert(tmux_calls:find("set%-option %-wu %-t @42 @nvim_agent_status"))
 assert(tmux_calls:find("set%-option %-wu %-t @42 @nvim_agent_owner"))
+assert(tmux_calls:find("set%-option %-w %-t @99 @nvim_agent_owner owner%-moved"))
 vim.env.TMUX, vim.env.TMUX_PANE, vim.env.PATH = tmux_env, pane_env, path_env
 vim.env.TMUX_TEST_LOG, vim.env.TMUX_TEST_OWNER, vim.env.TMUX_TEST_BADGE = nil, nil, nil
 vim.fn.delete(tmux_root, "rf")

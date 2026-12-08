@@ -1,25 +1,15 @@
 local M = {}
+local config = require("agent_dashboard.config")
+local fs = require("agent_dashboard.fs")
+local harnesses = require("agent_dashboard.harnesses")
 local platform = require("agent_dashboard.platform")
 
-local function executable(name)
-    if vim.fn.executable(name) == 1 then
-        vim.health.ok(name .. " is on PATH")
-    else
-        vim.health.warn(name .. " is not on PATH")
-    end
-end
-
-local function read(path)
-    if vim.fn.filereadable(path) ~= 1 then return nil end
-    return table.concat(vim.fn.readfile(path), "\n")
-end
-
-local function check_antigravity()
-    local agy_dir = platform.antigravity_dir()
+local function check_antigravity(cfg)
+    local agy_dir = platform.antigravity_dir(cfg)
     local agy_settings_path = platform.join(agy_dir, "settings.json")
-    local agy_hooks_path = platform.join(platform.antigravity_config_dir(), "hooks.json")
-    local agy_settings_text = read(agy_settings_path)
-    local agy_hooks_text = read(agy_hooks_path)
+    local agy_hooks_path = platform.join(platform.antigravity_config_dir(cfg), "hooks.json")
+    local agy_settings_text = fs.read_text(agy_settings_path)
+    local agy_hooks_text = fs.read_text(agy_hooks_path)
 
     local status_configured, status_disabled, hooks_configured, hooks_disabled = false, false, false, false
     if agy_settings_text then
@@ -90,13 +80,30 @@ end
 
 function M.check()
     vim.health.start("agent-dashboard.nvim")
-    executable("jq")
-    executable("claude")
-    executable("opencode")
-    executable("agy")
+    local cfg = config.get()
+
+    local available_cli = {}
+    local any_agent_cli = false
+    for _, harness_id in ipairs(harnesses.ORDER) do
+        local name = harnesses.specs[harness_id].exe
+        local found = vim.fn.executable(name) == 1
+        available_cli[name] = found
+        if found then any_agent_cli = true end
+    end
+    for _, harness_id in ipairs(harnesses.ORDER) do
+        local name = harnesses.specs[harness_id].exe
+        if available_cli[name] then
+            vim.health.ok(name .. " is on PATH")
+        elseif any_agent_cli then
+            vim.health.info(name .. " is not on PATH (optional)")
+        else
+            vim.health.warn(name .. " is not on PATH")
+        end
+    end
 
     local settings_path = vim.fn.expand("~/.claude/settings.json")
-    local settings_text = read(settings_path)
+    local settings_text = fs.read_text(settings_path)
+    local claude_reporter_found = false
     if not settings_text then
         vim.health.info("Claude Code settings not found at " .. settings_path)
     else
@@ -105,7 +112,7 @@ function M.check()
             vim.health.warn("Could not parse " .. settings_path)
         else
             local hooks = settings.hooks or {}
-            local reporter_found, notification_found, matcher_missing = false, false, false
+            local notification_found, matcher_missing = false, false
             for name, entries in pairs(hooks) do
                 if type(entries) == "table" then
                     for _, entry in ipairs(entries) do
@@ -113,7 +120,7 @@ function M.check()
                             for _, hook in ipairs(type(entry.hooks) == "table" and entry.hooks or {}) do
                                 if type(hook) == "table" and type(hook.command) == "string"
                                     and hook.command:find("agent-dashboard-report.sh", 1, true) then
-                                    reporter_found = true
+                                    claude_reporter_found = true
                                     if name == "Notification" then
                                         notification_found = true
                                         if entry.matcher ~= "permission_prompt" then matcher_missing = true end
@@ -124,7 +131,7 @@ function M.check()
                     end
                 end
             end
-            if reporter_found then
+            if claude_reporter_found then
                 vim.health.ok("Claude hooks reference agent-dashboard-report.sh")
             else
                 vim.health.warn("Claude hooks do not reference agent-dashboard-report.sh; run :AgentDashboard hooks")
@@ -137,11 +144,19 @@ function M.check()
         end
     end
 
+    if vim.fn.executable("jq") == 1 then
+        vim.health.ok("jq is on PATH")
+    elseif claude_reporter_found or (available_cli.claude and not platform.is_windows()) then
+        vim.health.warn("jq is not on PATH (required by the Claude reporter hook)")
+    else
+        vim.health.info("jq is not on PATH (only needed for the Claude reporter hook)")
+    end
+
     local config_dir = vim.fn.expand("~/.config/opencode")
     local plugin_path = config_dir .. "/agent-dashboard-tui.js"
     -- V2's global CLI config takes precedence over legacy TUI configuration.
-    local cli_config = read(config_dir .. "/cli.json")
-    local tui_config = cli_config or read(config_dir .. "/tui.jsonc") or read(config_dir .. "/tui.json")
+    local cli_config = fs.read_text(config_dir .. "/cli.json")
+    local tui_config = cli_config or fs.read_text(config_dir .. "/tui.jsonc") or fs.read_text(config_dir .. "/tui.json")
     local cli_reporter
     if cli_config then
         local ok, decoded = pcall(vim.json.decode, cli_config)
@@ -150,7 +165,7 @@ function M.check()
             if type(target) == "string" and target:sub(1, 1) ~= "-" then
                 target = target:gsub("^file://", "")
                 if not platform.is_abs(target) then target = config_dir .. "/" .. target end
-                local entrypoint = read(target .. "/tui.js")
+                local entrypoint = fs.read_text(target .. "/tui.js")
                 if entrypoint and entrypoint:find("agent-dashboard-tui.js", 1, true)
                     and vim.fn.filereadable(target .. "/agent-dashboard-tui.js") == 1 then
                     cli_reporter = true
@@ -174,22 +189,29 @@ function M.check()
         vim.health.ok("OpenCode TUI reporter is configured")
     end
 
-    check_antigravity()
+    check_antigravity(cfg)
 
-    local topics = require("agent_dashboard.topics")
-    local topics_dir = topics.directory()
-    local brief_limit = topics.brief_max_lines()
-    if vim.fn.isdirectory(topics_dir) == 1 then
-        for _, topic_dir in ipairs(vim.fn.globpath(topics_dir, "*", false, true)) do
-            local brief = topic_dir .. "/brief.md"
-            if vim.fn.filereadable(brief) == 1 then
-                local lines = vim.fn.readfile(brief)
-                if #lines > brief_limit then
-                    vim.health.warn(vim.fn.fnamemodify(topic_dir, ":t") .. " brief has " .. #lines
-                        .. " lines (recommended maximum: " .. brief_limit .. ")")
+    if type(cfg.topics) ~= "table" or cfg.topics.enabled ~= false then
+        local topics = require("agent_dashboard.topics")
+        local topics_dir = topics.directory()
+        local brief_limit = topics.brief_max_lines()
+        if vim.fn.isdirectory(topics_dir) == 1 then
+            for _, topic_dir in ipairs(vim.fn.globpath(topics_dir, "*", false, true)) do
+                local brief = topic_dir .. "/brief.md"
+                if vim.fn.filereadable(brief) == 1 then
+                    local lines = vim.fn.readfile(brief)
+                    if #lines > brief_limit then
+                        vim.health.warn(vim.fn.fnamemodify(topic_dir, ":t") .. " brief has " .. #lines
+                            .. " lines (recommended maximum: " .. brief_limit .. ")")
+                    end
                 end
             end
         end
+    end
+
+    local pending = require("agent_dashboard.capture").cleanup_pending()
+    if #pending > 0 then
+        vim.health.warn(#pending .. " capture helper cleanup" .. (#pending == 1 and " is" or "s are") .. " pending reconciliation")
     end
 end
 

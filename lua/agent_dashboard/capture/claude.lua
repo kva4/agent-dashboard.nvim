@@ -1,9 +1,8 @@
 local M = {}
+local fs = require("agent_dashboard.fs")
+local harnesses = require("agent_dashboard.harnesses")
+local platform = require("agent_dashboard.platform")
 local prepared = setmetatable({}, { __mode = "k" })
-
-local function valid_uuid(id)
-    return type(id) == "string" and id:match("^[%x]+%-%x+%-%x+%-%x+%-%x+$") ~= nil
-end
 
 local function helper_uuid(capture_id)
     if type(capture_id) ~= "string" or not capture_id:match("^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$") then
@@ -19,7 +18,7 @@ end
 
 function M.prepare(request, capture_id)
     if type(request) ~= "table" or type(request.source) ~= "table"
-        or type(request.source.session) ~= "string" or not valid_uuid(request.source.session) then
+        or type(request.source.session) ~= "string" or not harnesses.valid_uuid(request.source.session) then
         return nil, "Invalid Claude source session"
     end
     local helper, err = helper_uuid(capture_id)
@@ -30,14 +29,6 @@ function M.prepare(request, capture_id)
     end
     prepared[request] = { id = capture_id, helper = helper }
     return helper
-end
-
-local function environment()
-    local env = {}
-    for key, value in pairs(vim.fn.environ()) do
-        if key ~= "NVIM" and not key:match("^NVIM_AGENT_") then env[key] = value end
-    end
-    return env
 end
 
 function M.command(request, prompt, capture_id)
@@ -51,7 +42,7 @@ function M.command(request, prompt, capture_id)
         command[#command + 1] = "--model"
         command[#command + 1] = request.model
     end
-    return command, environment(), helper
+    return command, fs.clean_env(), helper
 end
 
 function M.start(request, prompt, ownership_callback, done)
@@ -87,9 +78,15 @@ function M.cancel(handle, callback)
     if type(handle) ~= "table" or not handle.process then callback(false, "Invalid process handle"); return end
     vim.fn.jobstop(handle.process)
     -- jobstop is asynchronous: callback only after on_exit confirms termination.
+    local deadline = vim.uv.now() + 5000
     local function wait()
-        if vim.fn.jobwait({ handle.process }, 0)[1] ~= -1 then callback(true)
-        else vim.defer_fn(wait, 10) end
+        if vim.fn.jobwait({ handle.process }, 0)[1] ~= -1 then
+            callback(true)
+        elseif vim.uv.now() >= deadline then
+            callback(false, "Claude capture worker did not exit")
+        else
+            vim.defer_fn(wait, 10)
+        end
     end
     wait()
 end
@@ -124,11 +121,11 @@ function M.parse(stdout, expected_id)
 end
 
 local function helper_path(request, helper_id)
-    if not valid_uuid(helper_id) or helper_id == request.source.session then return nil, "Refusing invalid Claude helper id" end
-    local root = vim.fn.expand("~/.claude/projects")
+    if not harnesses.valid_uuid(helper_id) or helper_id == request.source.session then return nil, "Refusing invalid Claude helper id" end
+    local root = platform.claude_projects_dir(request)
     local cwd = vim.uv.fs_realpath(request.source.project) or request.source.project
     local dirs = { cwd, request.source.project }
-    if vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1 then
+    if platform.is_windows() then
         dirs[#dirs + 1] = cwd:gsub("/", "\\")
         dirs[#dirs + 1] = request.source.project:gsub("/", "\\")
     end
@@ -156,7 +153,7 @@ end
 M.helper_path = helper_path
 
 function M.cleanup(request, helper_id, callback)
-    if not valid_uuid(helper_id) or not request or not request.source or helper_id == request.source.session then
+    if not harnesses.valid_uuid(helper_id) or not request or not request.source or helper_id == request.source.session then
         callback(false, "Refusing invalid Claude helper id"); return
     end
     local path, path_err = helper_path(request, helper_id)
@@ -178,12 +175,15 @@ function M.cleanup(request, helper_id, callback)
 end
 
 function M.cleanup_record(record, callback)
-    if type(record) ~= "table" or not valid_uuid(record.source_id) or not valid_uuid(record.helper_id)
+    if type(record) ~= "table" or not harnesses.valid_uuid(record.source_id) or not harnesses.valid_uuid(record.helper_id)
         or record.source_id == record.helper_id then callback(false, "Invalid Claude cleanup record"); return end
     if helper_uuid(record.id) ~= record.helper_id then
         callback(false, "Claude helper ID does not match its capture ownership record"); return
     end
-    M.cleanup({ source = { session = record.source_id, project = record.project } }, record.helper_id, callback)
+    M.cleanup({
+        source = { session = record.source_id, project = record.project },
+        claude_projects = record.claude_projects,
+    }, record.helper_id, callback)
 end
 
 return M

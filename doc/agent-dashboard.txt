@@ -207,8 +207,9 @@ changing the slot's attachment. Then |s| saves findings or |b| proposes a brief.
 The popup also shows Notes model and Brief model. |m| selects the note model and
 |M| (Shift-M) selects the brief model; Tab/Enter activates either field. Pick a
 configured/recently used model, Enter model ID… for another model, or Use
-configured default to return to the setup setting. OpenCode IDs use provider/model;
-Claude accepts an alias or full model ID.
+configured default to return to the setup setting. OpenCode IDs use
+provider/model (optionally #variant in V2); Claude accepts an alias or full
+model ID; Antigravity accepts model IDs listed by `agy models`.
 The additional model request runs separately; no prompt is pasted into
 the source terminal and nothing is submitted there. Save findings writes a
 distinct note with project/session provenance. Propose brief is session-based,
@@ -221,24 +222,27 @@ Legacy V1 capture remains supported and requires curl.
 Notes have a short lead and a session-shaped body; briefs orient future sessions
 with durable facts, decisions, constraints, status, and pointers to details.
 
-Set capture_models.claude and capture_models.opencode in setup() to choose the
-shared model for note and brief capture by source harness. To choose separate
-models, set capture_models.note.{harness} for Save findings and
-capture_models.brief.{harness} for Propose brief, where {harness} is claude or
-opencode. Kind-specific values override the shared harness setting; omitted
-values fall back to it. Existing configurations remain valid. Restart Neovim
-after changing setup configuration.
+Set capture_models.claude, capture_models.opencode, and optionally
+capture_models.antigravity in setup() to choose the shared model for note and
+brief capture by source harness. To choose separate models, set
+capture_models.note.{harness} for Save findings and
+capture_models.brief.{harness} for Propose brief, where {harness} is claude,
+opencode, or antigravity. Kind-specific values override the shared harness
+setting; omitted values fall back to it. Existing configurations remain valid.
+Restart Neovim after changing setup configuration.
 
 The popup preselects the last model used independently for notes/briefs and
-Claude/OpenCode. Before first use, it selects the configured default. Preferences
-are saved only when capture starts, not when a selection is edited or cancelled,
-and survive Neovim restarts. They are stored in capture_dir/model-history.json;
-capture_dir defaults to stdpath("state") .. "/agent-dashboard/capture".
+each harness (Claude, OpenCode, Antigravity). Before first use, it selects the
+configured default. Preferences are saved only when capture starts, not when a
+selection is edited or cancelled, and survive Neovim restarts. They are stored
+in capture_dir/model-history.json; capture_dir defaults to
+stdpath("state") .. "/agent-dashboard/capture".
 
 Claude accepts a model alias or full model ID; OpenCode requires a provider/model
-identifier available in your configured providers. Shared defaults are
-claude-sonnet-5-5 for Claude and openai/gpt-6.1-sol for OpenCode. Consolidation
-uses the model in the selected agent terminal.
+identifier available in your configured providers; Antigravity accepts model IDs
+from `agy models` (or uses `agy`'s active default when omitted). Shared defaults
+are claude-sonnet-5-5 for Claude and openai/gpt-6.1-sol for OpenCode.
+Consolidation uses the model in the selected agent terminal.
 
 The sidebar reports capture state. While active, |X| cancels. Failed results
 offer |o| open, |R| retry, and |d| dismiss; complete results offer |o| open,

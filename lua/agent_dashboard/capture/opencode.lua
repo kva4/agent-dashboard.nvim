@@ -1,13 +1,13 @@
 -- OpenCode capture uses a private, short-lived server so the helper identity is
 -- known and journalled before any model request can execute.
 local M = {}
+local fs = require("agent_dashboard.fs")
+local harnesses = require("agent_dashboard.harnesses")
+local platform = require("agent_dashboard.platform")
 local json = vim.json
 
 local function safe_env(request, v2)
-    local env = {}
-    for k, v in pairs(vim.fn.environ()) do
-        if k ~= "NVIM" and not k:match("^NVIM_AGENT_") then env[k] = v end
-    end
+    local env = fs.clean_env()
     local old = {}
     if env.OPENCODE_CONFIG_CONTENT then
         local ok, parsed = pcall(json.decode, env.OPENCODE_CONFIG_CONTENT)
@@ -43,12 +43,14 @@ local function api_version()
 end
 
 local function redact(h, text)
-    if h.v2 and h.env.OPENCODE_PASSWORD then return (text:gsub(h.env.OPENCODE_PASSWORD, "[redacted]")) end
+    if h.v2 and h.env.OPENCODE_PASSWORD then
+        return (text:gsub(vim.pesc(h.env.OPENCODE_PASSWORD), "[redacted]"))
+    end
     return text
 end
 
 local function valid_id(id)
-    return type(id) == "string" and id:match("^ses_[%w]+$") ~= nil
+    return harnesses.valid_session_id("opencode", id)
 end
 
 function M.command(request, prompt)
@@ -105,17 +107,6 @@ local function acknowledge_cancel(h)
     if h.pending_cancel_done then h.pending_cancel_done(true, "Private server exited") end
 end
 
-local function remove_helper(h, callback)
-    if not valid_id(h.helper_id) or h.helper_id == h.request.source.session then
-        callback(false, "Refusing invalid OpenCode helper ID"); return
-    end
-    http(h, "DELETE", "/session/" .. h.helper_id, nil, function(result, err)
-        if err then callback(false, err)
-        elseif result ~= nil then callback(true)
-        else callback(false, "OpenCode helper deletion failed") end
-    end)
-end
-
 local function deliver(h, result, err)
     if h.completion_delivered then return end
     h.completion_delivered = true
@@ -156,6 +147,144 @@ local function abort_owned(h, callback)
     end)
 end
 
+local function generate_output(h, helper_id, payload)
+    if h.cancel_requested or h.stopping or h.finished or h.server_stopped then return end
+    http(h, "POST", "/session/" .. helper_id .. (h.v2 and "/generate" or "/message"), payload, function(message, message_err)
+        if h.cancel_requested then return end
+        if message_err or type(message) ~= "table" then
+            finish(h, nil, message_err or "Invalid OpenCode response")
+            return
+        end
+        local text = ""
+        if h.v2 then
+            text = type(message.data) == "table" and message.data.text or nil
+        else
+            for _, part in ipairs(message.parts or {}) do
+                if part.type == "text" then text = text .. (part.text or "") end
+            end
+        end
+        if type(text) ~= "string" or vim.trim(text) == "" then
+            finish(h, nil, "OpenCode returned no text")
+            return
+        end
+        -- The coordinator must persist this output before calling cleanup.
+        h.result = { helper_id = helper_id, text = text }
+        deliver(h, h.result)
+    end)
+end
+
+local function select_model_and_generate(h, helper_id, prompt)
+    local payload = h.v2 and { prompt = prompt }
+        or { tools = { ["*"] = false }, parts = { { type = "text", text = prompt } } }
+    local model
+    if h.request.model then
+        local provider, name = h.request.model:match("^([^/]+)/(.+)$")
+        if not provider then
+            finish(h, nil, "Invalid model identifier")
+            return
+        end
+        if h.v2 then
+            local id, variant = name:match("^([^#]+)#(.+)$")
+            model = { providerID = provider, id = id or name, variant = variant }
+        else
+            payload.model = { providerID = provider, modelID = name }
+        end
+    end
+    if model then
+        http(h, "POST", "/session/" .. helper_id .. "/model", { model = model }, function(_, model_err)
+            if model_err then
+                finish(h, nil, "Could not select capture model: " .. model_err)
+            else
+                generate_output(h, helper_id, payload)
+            end
+        end)
+    else
+        generate_output(h, helper_id, payload)
+    end
+end
+
+local function tag_helper(h, helper_id, prompt, ownership_callback)
+    h.owned_title = "agent-dashboard-capture:" .. (h.request.capture_id or "capture")
+    local tag_payload = { title = h.owned_title }
+    if h.v2 then tag_payload.permissions = { { action = "*", resource = "*", effect = "deny" } } end
+    h.tag_pending = true
+    http(h, "PATCH", "/session/" .. helper_id, tag_payload, function(_, tag_err)
+        h.tag_pending = false
+        if h.cancel_requested then
+            local called, accepted = pcall(ownership_callback, helper_id)
+            if h.v2 then
+                h.ownership_journaled = called and accepted ~= false
+                stop_server(h, function() acknowledge_cancel(h) end)
+                return
+            end
+            if not called or accepted == false then
+                stop_server(h, function()
+                    deliver(h, nil, "Could not journal helper during cancellation")
+                    if h.pending_cancel_done then h.pending_cancel_done(true, "Private server stopped") end
+                end)
+            else
+                h.ownership_journaled = true
+                abort_owned(h, h.pending_cancel_done or function() end)
+            end
+            return
+        end
+        if tag_err then
+            pcall(ownership_callback, helper_id)
+            finish(h, nil, "Could not tag helper before prompt: " .. tag_err)
+            return
+        end
+        local ok, accepted = pcall(ownership_callback, helper_id)
+        if not ok or accepted == false then
+            -- No prompt was sent. Keep the tagged helper for safe
+            -- reconciliation rather than deleting before a durable journal.
+            finish(h, nil, "Could not journal OpenCode helper ownership")
+            return
+        end
+        h.ownership_journaled = true
+        if h.finished or h.server_stopped then return end
+        if h.cancel_requested then
+            if h.v2 then stop_server(h, function() acknowledge_cancel(h) end)
+            else abort_owned(h, h.pending_cancel_done or function() end) end
+            return
+        end
+        select_model_and_generate(h, helper_id, prompt)
+    end)
+end
+
+local function fork_session(h, prompt, ownership_callback)
+    if h.finished or h.stopping then return end
+    -- OpenCode generates fork IDs server-side. Journal the unresolved
+    -- fork intent too, so a lost response is surfaced rather than
+    -- incorrectly reported as successful cleanup.
+    local intent_ok, intent_saved = pcall(ownership_callback, nil, "forking")
+    if not intent_ok or intent_saved == false then
+        finish(h, nil, "Cannot journal OpenCode fork intent")
+        return
+    end
+    h.fork_pending = true
+    local fork_body = h.v2 and vim.empty_dict() or nil
+    http(h, "POST", "/session/" .. h.request.source.session .. "/fork", fork_body, function(response, err)
+        local fork = response
+        if h.v2 then fork = type(response) == "table" and response.data or nil end
+        if type(fork) ~= "table" or type(fork.id) ~= "string" or not valid_id(fork.id)
+            or fork.id == h.request.source.session then
+            h.fork_pending = false
+            acknowledge_cancel(h)
+            finish(h, nil, err or "OpenCode returned invalid fork identity")
+            return
+        end
+        h.helper_id = fork.id
+        h.fork_pending = false
+        if h.finished or h.server_stopped or h.stopping then
+            local called, accepted = pcall(ownership_callback, fork.id)
+            h.ownership_journaled = called and accepted ~= false
+            acknowledge_cancel(h)
+            return
+        end
+        tag_helper(h, fork.id, prompt, ownership_callback)
+    end)
+end
+
 function M.start(request, prompt, ownership_callback, done)
     local version, version_err = api_version()
     if not version then return nil, version_err end
@@ -176,144 +305,32 @@ function M.start(request, prompt, ownership_callback, done)
         args = server_args,
         cwd = request.source.project, env = env, stdio = { nil, out, errpipe },
     }, function(code)
-            h.server_stopped = true
-            if not out:is_closing() then out:close() end
-            if not errpipe:is_closing() then errpipe:close() end
-            if h.server and not h.server:is_closing() then h.server:close() end
-            local waiters = h.stop_waiters or {}; h.stop_waiters = {}
-            vim.schedule(function()
-                for _, cb in ipairs(waiters) do cb() end
-                if not h.finished and not h.stopping then
-                    h.finished = true
-                    deliver(h, nil, "OpenCode server exited (" .. code .. "): " .. stdout .. (h.stderr or ""))
-                end
-                acknowledge_cancel(h)
-            end)
+        h.server_stopped = true
+        if not out:is_closing() then out:close() end
+        if not errpipe:is_closing() then errpipe:close() end
+        if h.server and not h.server:is_closing() then h.server:close() end
+        local waiters = h.stop_waiters or {}; h.stop_waiters = {}
+        vim.schedule(function()
+            for _, cb in ipairs(waiters) do cb() end
+            if not h.finished and not h.stopping then
+                h.finished = true
+                deliver(h, nil, "OpenCode server exited (" .. code .. "): " .. stdout .. (h.stderr or ""))
+            end
+            acknowledge_cancel(h)
         end)
+    end)
     if not h.server then
         out:close(); errpipe:close()
         return nil, "Could not start OpenCode server"
     end
     out:read_start(function(read_err, chunk)
         if read_err then finish(h, nil, "OpenCode server stdout error: " .. read_err); return end
-        if chunk then
-            stdout = stdout .. chunk
-            local port = stdout:match("https?://127%.0%.0%.1:(%d+)") or stdout:match("127%.0%.0%.1:(%d+)")
-            if port and not h.base then
-                h.base = "http://127.0.0.1:" .. port
-                vim.schedule(function()
-                if h.finished or h.stopping then return end
-                -- OpenCode generates fork IDs server-side. Journal the unresolved
-                -- fork intent too, so a lost response is surfaced rather than
-                -- incorrectly reported as successful cleanup.
-                local intent_ok, intent_saved = pcall(ownership_callback, nil, "forking")
-                if not intent_ok or intent_saved == false then
-                    finish(h, nil, "Cannot journal OpenCode fork intent"); return
-                end
-                h.fork_pending = true
-                http(h, "POST", "/session/" .. request.source.session .. "/fork", h.v2 and vim.empty_dict() or nil, function(response, err)
-                        local fork = response
-                        if h.v2 then fork = type(response) == "table" and response.data or nil end
-                        if type(fork) ~= "table" or type(fork.id) ~= "string" or not valid_id(fork.id)
-                            or fork.id == request.source.session then
-                            h.fork_pending = false
-                            acknowledge_cancel(h)
-                            finish(h, nil, err or "OpenCode returned invalid fork identity"); return
-                        end
-                        h.helper_id = fork.id
-                        h.fork_pending = false
-                        if h.finished or h.server_stopped or h.stopping then
-                            local called, accepted = pcall(ownership_callback, fork.id)
-                            h.ownership_journaled = called and accepted ~= false
-                            acknowledge_cancel(h)
-                            return
-                        end
-                        h.owned_title = "agent-dashboard-capture:" .. (request.capture_id or "capture")
-                        local tag_payload = { title = h.owned_title }
-                        if h.v2 then tag_payload.permissions = { { action = "*", resource = "*", effect = "deny" } } end
-                        h.tag_pending = true
-                        http(h, "PATCH", "/session/" .. fork.id, tag_payload, function(tag, tag_err)
-                        h.tag_pending = false
-                        if h.cancel_requested then
-                            local called, accepted = pcall(ownership_callback, fork.id)
-                            if h.v2 then
-                                h.ownership_journaled = called and accepted ~= false
-                                stop_server(h, function() acknowledge_cancel(h) end)
-                                return
-                            end
-                            if not called or accepted == false then
-                                stop_server(h, function()
-                                    deliver(h, nil, "Could not journal helper during cancellation")
-                                    if h.pending_cancel_done then h.pending_cancel_done(true, "Private server stopped") end
-                                end)
-                            else
-                                h.ownership_journaled = true
-                                abort_owned(h, h.pending_cancel_done or function() end)
-                            end
-                            return
-                        end
-                        if tag_err then
-                            pcall(ownership_callback, fork.id)
-                            finish(h, nil, "Could not tag helper before prompt: " .. tag_err)
-                            return
-                        end
-                        local ok, accepted = pcall(ownership_callback, fork.id)
-                        if not ok or accepted == false then
-                            -- No prompt was sent. Keep the tagged helper for safe
-                            -- reconciliation rather than deleting before a durable journal.
-                            finish(h, nil, "Could not journal OpenCode helper ownership")
-                            return
-                        end
-                        h.ownership_journaled = true
-                        if h.finished or h.server_stopped then return end
-                        if h.cancel_requested then
-                            if h.v2 then stop_server(h, function() acknowledge_cancel(h) end)
-                            else abort_owned(h, h.pending_cancel_done or function() end) end
-                            return
-                        end
-                        local payload = h.v2 and { prompt = prompt }
-                            or { tools = { ["*"] = false }, parts = { { type = "text", text = prompt } } }
-                        local model
-                        if request.model then
-                            local provider, name = request.model:match("^([^/]+)/(.+)$")
-                            if not provider then finish(h, nil, "Invalid model identifier"); return end
-                            if h.v2 then
-                                local id, variant = name:match("^([^#]+)#(.+)$")
-                                model = { providerID = provider, id = id or name, variant = variant }
-                            else payload.model = { providerID = provider, modelID = name } end
-                        end
-                        local function generate()
-                            if h.cancel_requested or h.stopping or h.finished or h.server_stopped then return end
-                            http(h, "POST", "/session/" .. fork.id .. (h.v2 and "/generate" or "/message"), payload, function(message, message_err)
-                                if h.cancel_requested then return end
-                                if message_err or type(message) ~= "table" then
-                                    finish(h, nil, message_err or "Invalid OpenCode response")
-                                    return
-                                end
-                                local text = ""
-                                if h.v2 then
-                                    text = type(message.data) == "table" and message.data.text or nil
-                                else
-                                    for _, part in ipairs(message.parts or {}) do
-                                        if part.type == "text" then text = text .. (part.text or "") end
-                                    end
-                                end
-                                if type(text) ~= "string" or vim.trim(text) == "" then finish(h, nil, "OpenCode returned no text"); return end
-                                -- The coordinator must persist this output before calling cleanup.
-                                h.result = { helper_id = fork.id, text = text }
-                                deliver(h, h.result)
-                            end)
-                        end
-                        if model then
-                            http(h, "POST", "/session/" .. fork.id .. "/model", { model = model }, function(_, model_err)
-                                if model_err then finish(h, nil, "Could not select capture model: " .. model_err)
-                                else generate() end
-                            end)
-                        else generate() end
-                        end)
-                    end)
-                end)
-            end
+        if not chunk then return end
+        stdout = stdout .. chunk
+        local port = stdout:match("https?://127%.0%.0%.1:(%d+)") or stdout:match("127%.0%.0%.1:(%d+)")
+        if port and not h.base then
+            h.base = "http://127.0.0.1:" .. port
+            vim.schedule(function() fork_session(h, prompt, ownership_callback) end)
         end
     end)
     errpipe:read_start(function(_, chunk) if chunk then h.stderr = (h.stderr or "") .. chunk end end)
@@ -370,7 +387,7 @@ function M.cleanup_record(record, callback)
         callback(false, "Refusing invalid OpenCode helper ID"); return
     end
     -- Reconciliation is safe only once the recorded capture process is gone.
-    if record.pid and vim.uv.kill(tonumber(record.pid), 0) == 0 then
+    if record.pid and platform.process_alive(tonumber(record.pid)) then
         callback(false, "Recorded capture process is still alive"); return
     end
     local version, version_err = api_version()

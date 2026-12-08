@@ -2,58 +2,26 @@
 -- read-only and generates the note/brief in a fresh disposable `agy` session
 -- with all tools denied, then deletes that disposable helper session.
 local M = {}
+local fs = require("agent_dashboard.fs")
+local harnesses = require("agent_dashboard.harnesses")
 local platform = require("agent_dashboard.platform")
-local uuid_pattern = "^[%x]+%-%x+%-%x+%-%x+%-%x+$"
-
-local function valid_uuid(id)
-    return type(id) == "string" and id:match(uuid_pattern) ~= nil
-end
-
-local function read_all(path)
-    local fd = vim.uv.fs_open(path, "r", 0)
-    if not fd then return nil end
-    local stat = vim.uv.fs_fstat(fd)
-    local data = stat and stat.size and stat.size > 0 and vim.uv.fs_read(fd, stat.size, 0) or ""
-    vim.uv.fs_close(fd)
-    return data
-end
-
-local function conversation_exists(root, id)
-    for _, ext in ipairs({ ".db", ".pb" }) do
-        local info = vim.uv.fs_stat(platform.join(root, "conversations", id .. ext))
-        if info and info.type == "file" then return true end
-    end
-    return false
-end
+local agy_sessions = require("agent_dashboard.sessions.antigravity")
 
 local function environment(request)
-    local env = {}
-    for key, value in pairs(vim.fn.environ()) do
-        if key ~= "NVIM" and not key:match("^NVIM_AGENT_") and not key:match("^ANTIGRAVITY_") then
-            env[key] = value
-        end
-    end
+    local extra
     if type(request) == "table" and type(request.capture_id) == "string" and request.capture_id ~= "" then
-        env.AGENT_DASHBOARD_CAPTURE_ID = request.capture_id
+        extra = { AGENT_DASHBOARD_CAPTURE_ID = request.capture_id }
     end
-    return env
+    return fs.clean_env({ "^ANTIGRAVITY_" }, extra)
 end
 
 function M.transcript_path(source_id, opts)
     return platform.join(platform.antigravity_dir(opts), "brain", source_id, ".system_generated", "logs", "transcript.jsonl")
 end
 
-local function clean_user_content(content)
-    local inner = content:match("<USER_REQUEST>%s*(.-)%s*</USER_REQUEST>")
-    if inner then return vim.trim(inner) end
-    local cleaned = content:gsub("<ADDITIONAL_METADATA>.-</ADDITIONAL_METADATA>", "")
-        :gsub("<USER_SETTINGS_CHANGE>.-</USER_SETTINGS_CHANGE>", "")
-    return vim.trim(cleaned)
-end
-
 function M.format_transcript(source_id, opts)
-    if not valid_uuid(source_id) then return nil, "Invalid Antigravity source session" end
-    local raw = read_all(M.transcript_path(source_id, opts))
+    if not harnesses.valid_uuid(source_id) then return nil, "Invalid Antigravity source session" end
+    local raw = fs.read_all(M.transcript_path(source_id, opts))
     if not raw or vim.trim(raw) == "" then
         return nil, "Antigravity conversation transcript not found"
     end
@@ -62,7 +30,7 @@ function M.format_transcript(source_id, opts)
         local ok, entry = pcall(vim.json.decode, line)
         if ok and type(entry) == "table" then
             if entry.type == "USER_INPUT" and type(entry.content) == "string" then
-                local text = clean_user_content(entry.content)
+                local text = agy_sessions.clean_user_content(entry.content)
                 if text ~= "" then blocks[#blocks + 1] = "User:\n" .. text end
             elseif entry.type == "PLANNER_RESPONSE" then
                 local content = type(entry.content) == "string" and vim.trim(entry.content) or ""
@@ -96,7 +64,7 @@ function M.format_transcript(source_id, opts)
 end
 
 function M.command(request)
-    if type(request) ~= "table" or type(request.source) ~= "table" or not valid_uuid(request.source.session) then
+    if type(request) ~= "table" or type(request.source) ~= "table" or not harnesses.valid_uuid(request.source.session) then
         return nil, "Invalid Antigravity source session"
     end
     local settings = {
@@ -116,9 +84,6 @@ function M.command(request)
         statusLine = { enabled = false },
         disableSlashCommands = true,
     }
-    if type(request.capture_id) == "string" and request.capture_id ~= "" then
-        settings.agentDashboardCaptureId = request.capture_id
-    end
     local command = {
         "agy",
         "--input-format", "stream-json",
@@ -146,7 +111,7 @@ function M.parse_stream(stdout, source_id)
                 or (type(event.result) == "table" and event.result.conversation_id)
                 or (type(event.step_update) == "table" and event.step_update.conversation_id)
             if type(cid) == "string" and cid ~= "" then
-                if not valid_uuid(cid) then return nil, "Antigravity returned invalid helper session id" end
+                if not harnesses.valid_uuid(cid) then return nil, "Antigravity returned invalid helper session id" end
                 if cid == source_id then return nil, "Antigravity event identified source, not helper" end
                 if helper_id and helper_id ~= cid then return nil, "Antigravity reported multiple helper IDs" end
                 helper_id = cid
@@ -235,7 +200,7 @@ function M.start(request, prompt, ownership_callback, done)
         if not ok or type(event) ~= "table" then return end
         if event.event == "init" and type(event.conversation_id) == "string" and not h.helper_id then
             local cid = event.conversation_id
-            if not valid_uuid(cid) or cid == request.source.session then
+            if not harnesses.valid_uuid(cid) or cid == request.source.session then
                 h.ownership_failed = "Antigravity returned invalid helper identity"
                 if h.proc then pcall(function() h.proc:kill("sigterm") end) end
                 return
@@ -328,39 +293,16 @@ function M.cancel(handle, callback)
 end
 
 local function clean_helper(project, helper_id, source_id, opts, callback)
-    if not valid_uuid(helper_id) or helper_id == source_id then
+    if not harnesses.valid_uuid(helper_id) or helper_id == source_id then
         callback(false, "Refusing invalid Antigravity helper id")
         return
     end
-    local root = platform.antigravity_dir(opts)
-    local conv_dir_exists = vim.uv.fs_stat(platform.join(root, "conversations")) ~= nil
-    if conv_dir_exists and not conversation_exists(root, helper_id) then
-        callback(true)
-        return
-    end
-    local ok, err = pcall(vim.system, { "agy", "conversations", "clean", "--yes", helper_id }, {
-        cwd = project,
+    agy_sessions.clean_conversation(project, helper_id, {
+        antigravity_dir = opts and opts.antigravity_dir,
         env = environment({}),
         clear_env = true,
-        text = true,
-        timeout = 30000,
-    }, function(result)
-        vim.schedule(function()
-            local output = vim.trim((result.stderr or "") .. "\n" .. (result.stdout or ""))
-            if result.code ~= 0 then
-                callback(false, output ~= "" and output or ("agy clean exited with code " .. tostring(result.code)))
-                return
-            end
-            if output:find("Skipped ", 1, true) or (conv_dir_exists and conversation_exists(root, helper_id)) then
-                callback(false, output ~= "" and output or "Antigravity helper conversation could not be deleted")
-                return
-            end
-            callback(true)
-        end)
-    end)
-    if not ok then
-        callback(false, "Could not start agy cleanup: " .. tostring(err))
-    end
+        skip_if_missing = true,
+    }, callback)
 end
 
 function M.cleanup(request, helper_id, callback)
@@ -372,7 +314,7 @@ function M.cleanup(request, helper_id, callback)
 end
 
 function M.cleanup_record(record, callback)
-    if type(record) ~= "table" or not valid_uuid(record.source_id) or not valid_uuid(record.helper_id)
+    if type(record) ~= "table" or not harnesses.valid_uuid(record.source_id) or not harnesses.valid_uuid(record.helper_id)
         or record.source_id == record.helper_id then
         callback(false, "Invalid Antigravity cleanup record")
         return

@@ -1,5 +1,7 @@
 -- Isolated topic capture. Only this coordinator writes results and owns helpers.
 local M = {}
+local fs = require("agent_dashboard.fs")
+local harnesses = require("agent_dashboard.harnesses")
 local model_history = require("agent_dashboard.capture_model_history")
 local platform = require("agent_dashboard.platform")
 local latest, config, sequence = nil, {}, 0
@@ -7,45 +9,26 @@ local pending = {}
 local active_states = { starting = true, capturing = true, saving = true, cleaning = true }
 local workflow = "agent-dashboard-capture-v1"
 
-local function read(path)
-    if vim.fn.filereadable(path) ~= 1 then return nil end
-    return table.concat(vim.fn.readfile(path, "b"), "\n")
-end
-
 local function changed()
     if config.on_change then vim.schedule(function() config.on_change(latest) end) end
 end
 
 local function persist(record)
     local path = config.dir .. "/" .. record.id .. ".json"
-    local tmp = path .. ".tmp"
-    local fd, err = vim.uv.fs_open(tmp, "w", 384)
-    if not fd then return nil, err end
-    local text = vim.json.encode(record)
-    local written, write_err = vim.uv.fs_write(fd, text, 0)
-    local synced, sync_err
-    if written == #text then synced, sync_err = vim.uv.fs_fsync(fd) end
-    vim.uv.fs_close(fd)
-    if written ~= #text or not synced then
-        vim.uv.fs_unlink(tmp)
-        return nil, write_err or sync_err or "Incomplete journal write"
-    end
-    local renamed, rename_err = vim.uv.fs_rename(tmp, path)
-    if not renamed then vim.uv.fs_unlink(tmp); return nil, rename_err end
-    return true
+    return fs.write_atomic(path, vim.json.encode(record))
 end
 
 local function record_for(job)
     local source = job.request.source
     -- Never put prompts, focus, brief text, or model output in the cleanup journal.
     return {
-        schema = 1, workflow = workflow, id = job.id, harness = source.harness,
-        source_id = source.session, project = source.project, slot_id = source.slot_id,
-        topic_id = job.request.topic_id, kind = job.request.kind, state = job.state,
-        helper_id = job.helper_id, pid = job.pid, path = job.path,
+        schema = 1, workflow = workflow, id = job.id, owner_pid = vim.fn.getpid(),
+        harness = source.harness, source_id = source.session, project = source.project,
+        slot_id = source.slot_id, topic_id = job.request.topic_id, kind = job.request.kind,
+        state = job.state, helper_id = job.helper_id, pid = job.pid, path = job.path,
         recovery_path = job.recovery_path, error = job.error, cleanup_error = job.cleanup_error,
         cleanup_done = job.cleanup_done, cancelled = job.cancelled,
-        fork_pending = job.fork_pending,
+        fork_pending = job.fork_pending, dismissed = job.dismissed,
     }
 end
 
@@ -127,12 +110,12 @@ local function complete(job, adapter, result, err)
     end
     local topics = require("agent_dashboard.topics")
     job.recovery_path = config.dir .. "/" .. job.id .. ".output.md"
-    local recovered, recovery_err = topics.write_new(job.recovery_path, result.text)
+    local recovered, recovery_err = fs.write_new(job.recovery_path, result.text)
     if not recovered then
         local recovery_dir = vim.fn.stdpath("data") .. "/agent-dashboard/capture-results"
         pcall(vim.fn.mkdir, recovery_dir, "p", 448)
         local fallback = recovery_dir .. "/" .. job.id .. ".md"
-        recovered, recovery_err = topics.write_new(fallback, result.text)
+        recovered, recovery_err = fs.write_new(fallback, result.text)
         if recovered then job.recovery_path = fallback end
     end
     if not recovered then
@@ -194,13 +177,13 @@ end
 
 M.validate_model = model_history.validate
 
-function M.validate(request)
+local function validate_request(request)
     if type(request) ~= "table" or (request.kind ~= "note" and request.kind ~= "brief")
         or type(request.topic_id) ~= "string" or type(request.source) ~= "table" then
         return nil, "Choose a topic and capture type"
     end
     local source = request.source
-    if (source.harness ~= "claude" and source.harness ~= "opencode" and source.harness ~= "antigravity")
+    if not harnesses.is_known(source.harness)
         or type(source.session) ~= "string" or source.session == "" or source.session == "none"
         or source.session == "unknown" or type(source.project) ~= "string" or source.project == ""
         or source.status ~= "idle" or source.reported ~= true then
@@ -212,12 +195,29 @@ function M.validate(request)
     local valid_model, validation_error = M.validate_model(source.harness, model)
     if not valid_model then return nil, validation_error end
     local topics = require("agent_dashboard.topics")
-    if not topics.get(request.topic_id) then return nil, "Topic not found: " .. request.topic_id end
+    local topic = topics.get(request.topic_id)
+    if not topic then return nil, "Topic not found: " .. request.topic_id end
+    local snapshot
     if request.kind == "brief" then
-        local snapshot, err = topics.capture_snapshot(request.topic_id)
+        local err
+        snapshot, err = topics.capture_snapshot(request.topic_id)
         if not snapshot then return nil, err end
     end
+    return { model = model, topic = topic, snapshot = snapshot }
+end
+
+function M.validate(request)
+    local resolved, err = validate_request(request)
+    if not resolved then return nil, err end
     return true
+end
+
+local function generate_capture_id()
+    local ok, bytes = pcall(vim.uv.random, 16)
+    if ok and type(bytes) == "string" and #bytes == 16 then
+        return (bytes:gsub(".", function(byte) return string.format("%02x", byte:byte()) end))
+    end
+    return vim.fn.sha256(os.time() .. ":" .. sequence .. ":" .. tostring({})):sub(1, 32)
 end
 
 local function busy() return latest and active_states[latest.state] end
@@ -225,21 +225,16 @@ local function busy() return latest and active_states[latest.state] end
 function M.start(request)
     if not config.dir then M.setup() end
     if busy() then return nil, "A capture is already active; wait or cancel it" end
-    local valid, err = M.validate(request)
-    if not valid then return nil, err end
+    local resolved, err = validate_request(request)
+    if not resolved then return nil, err end
     sequence = sequence + 1
     local frozen = vim.deepcopy(request)
-    frozen.model = capture_model(frozen)
+    frozen.model = resolved.model
     if config.antigravity_dir and not frozen.antigravity_dir then frozen.antigravity_dir = config.antigravity_dir end
-    local topics = require("agent_dashboard.topics")
-    local snapshot
-    if frozen.kind == "brief" then
-        snapshot, err = topics.capture_snapshot(frozen.topic_id)
-        if not snapshot then return nil, err end
-    end
+    if config.claude_projects and not frozen.claude_projects then frozen.claude_projects = config.claude_projects end
     local job = {
-        id = vim.fn.sha256(os.time() .. ":" .. sequence .. ":" .. tostring({})):sub(1, 32),
-        request = frozen, snapshot = snapshot, topic_title = topics.get(frozen.topic_id).title, state = "starting",
+        id = generate_capture_id(),
+        request = frozen, snapshot = resolved.snapshot, topic_title = resolved.topic.title, state = "starting",
     }
     frozen.capture_id = job.id
     latest = job
@@ -306,6 +301,27 @@ function M.retry()
 end
 function M.dismiss()
     if busy() then return false, "Cannot dismiss an active capture" end
+    if latest then
+        local dismissed = latest
+        local record = pending[dismissed.id]
+        if not record and config.dir and type(dismissed.id) == "string" then
+            local path = config.dir .. "/" .. dismissed.id .. ".json"
+            local decoded, loaded = pcall(vim.json.decode, fs.read_text(path, "b") or "")
+            if decoded and type(loaded) == "table" and loaded.id == dismissed.id then
+                record = loaded
+            end
+        end
+        if record then
+            record.dismissed = true
+            -- Known helpers remain in `pending` so they stay hidden from recent
+            -- sessions and get cleaned up on startup; entries without a verifiable
+            -- helper ID cannot be auto-cleaned and should stop haunting future runs.
+            if not record.helper_id then
+                pending[dismissed.id] = nil
+            end
+            persist(record)
+        end
+    end
     latest = nil
     changed()
     return true
@@ -327,9 +343,20 @@ local function valid_record(record, filename)
     return type(record) == "table" and record.schema == 1 and record.workflow == workflow
         and type(record.id) == "string" and record.id:match("^%x+$") and #record.id == 32
         and platform.same_path(filename, config.dir .. "/" .. record.id .. ".json")
-        and (record.harness == "claude" or record.harness == "opencode" or record.harness == "antigravity")
+        and harnesses.is_known(record.harness)
         and type(record.source_id) == "string" and type(record.project) == "string"
         and (not record.helper_id or record.helper_id ~= record.source_id)
+end
+
+local function kill_and_wait(pid, callback)
+    pcall(vim.uv.kill, pid, "sigterm")
+    local attempts = 0
+    local function wait()
+        if not platform.process_alive(pid) then callback(true)
+        elseif attempts >= 50 then callback(false, "Capture worker has not stopped")
+        else attempts = attempts + 1; vim.defer_fn(wait, 100) end
+    end
+    wait()
 end
 
 -- PIDs can be reused. Verify the capture-specific marker before signalling one.
@@ -348,14 +375,7 @@ local function stop_record_windows(record, callback)
                 callback(false, "Recorded PID cannot be verified as this capture worker")
                 return
             end
-            pcall(vim.uv.kill, record.pid, "sigterm")
-            local attempts = 0
-            local function wait()
-                if not platform.process_alive(record.pid) then callback(true)
-                elseif attempts >= 50 then callback(false, "Capture worker has not stopped")
-                else attempts = attempts + 1; vim.defer_fn(wait, 100) end
-            end
-            wait()
+            kill_and_wait(record.pid, callback)
         end)
     end)
     if not ok then callback(false, "Cannot confirm the capture worker stopped") end
@@ -370,10 +390,10 @@ local function stop_record(record, callback)
         if record.harness ~= "claude" or not record.helper_id then callback(true); return end
         -- The host may have crashed between spawn and persisting the PID. A
         -- preassigned Claude UUID also identifies that short launch window.
-        vim.system({ "ps", "ax", "-o", "pid=", "-o", "command=" }, { text = true }, function(result)
+        local ok = pcall(vim.system, { "ps", "ax", "-o", "pid=", "-o", "command=" }, { text = true }, function(result)
             vim.schedule(function()
                 if result.code ~= 0 then callback(false, "Cannot confirm the capture worker stopped"); return end
-                for line in result.stdout:gmatch("[^\n]+") do
+                for line in (result.stdout or ""):gmatch("[^\n]+") do
                     if line:find("--session-id " .. record.helper_id, 1, true)
                         and line:find("--fork-session", 1, true) then
                         record.pid = tonumber(line:match("^%s*(%d+)"))
@@ -384,76 +404,84 @@ local function stop_record(record, callback)
                 callback(true)
             end)
         end)
+        if not ok then callback(false, "Cannot confirm the capture worker stopped") end
         return
     end
-    vim.system({ "ps", "eww", "-p", tostring(record.pid), "-o", "command=" }, { text = true }, function(result)
+    if not platform.process_alive(record.pid) then callback(true); return end
+    local ok = pcall(vim.system, { "ps", "eww", "-p", tostring(record.pid), "-o", "command=" }, { text = true }, function(result)
         vim.schedule(function()
-            if result.code ~= 0 or vim.trim(result.stdout) == "" then callback(true); return end
+            if result.code ~= 0 or vim.trim(result.stdout or "") == "" then callback(true); return end
             local marker = record.harness == "claude" and record.helper_id or ("AGENT_DASHBOARD_CAPTURE_ID=" .. record.id)
             if not marker or not result.stdout:find(marker, 1, true) then
                 callback(false, "Recorded PID cannot be verified as this capture worker")
                 return
             end
-            vim.uv.kill(record.pid, "sigterm")
-            local attempts = 0
-            local function wait()
-                vim.system({ "ps", "-p", tostring(record.pid), "-o", "pid=" }, { text = true }, function(status)
-                    vim.schedule(function()
-                        if status.code ~= 0 then callback(true)
-                        elseif attempts >= 50 then callback(false, "Capture worker has not stopped")
-                        else attempts = attempts + 1; vim.defer_fn(wait, 100) end
-                    end)
-                end)
-            end
-            wait()
+            kill_and_wait(record.pid, callback)
         end)
     end)
+    if not ok then callback(false, "Cannot confirm the capture worker stopped") end
 end
 
 function M._reconcile()
+    local self_pid = vim.fn.getpid()
     for _, filename in ipairs(vim.fn.globpath(config.dir, "*.json", false, true)) do
-        local decoded, record = pcall(vim.json.decode, read(filename) or "")
+        local decoded, record = pcall(vim.json.decode, fs.read_text(filename, "b") or "")
         if decoded and valid_record(record, filename) and not record.cleanup_done then
-            if not record.recovery_path and vim.fn.filereadable(config.dir .. "/" .. record.id .. ".output.md") == 1 then
-                record.recovery_path = config.dir .. "/" .. record.id .. ".output.md"
-            end
-            pending[record.id] = record
-            stop_record(record, function(stopped, stop_err)
-                local function done(clean, cleanup_err)
-                    record.cleanup_done = clean == true
-                    record.state = record.path and "complete" or (record.cancelled and "cancelled" or "failed")
-                    record.error = record.error or (not record.path and "Capture interrupted; retry from an idle session" or nil)
-                    record.cleanup_error = nil
-                    if not clean then record.cleanup_error = cleanup_err end
-                    persist(record)
-                    if clean then pending[record.id] = nil end
-                    if clean and record.path and record.recovery_path then
-                        vim.fn.delete(record.recovery_path)
-                        record.recovery_path = nil
+            -- Never interfere with a capture owned by another still-running Neovim session.
+            local owned_by_other_live_nvim = type(record.owner_pid) == "number"
+                and record.owner_pid > 0
+                and record.owner_pid ~= self_pid
+                and platform.process_alive(record.owner_pid)
+            -- Already-dismissed records without a known helper have nothing left to clean.
+            if not owned_by_other_live_nvim and not (record.dismissed and not record.helper_id) then
+                local was_active = active_states[record.state] == true
+                if not record.recovery_path and vim.fn.filereadable(config.dir .. "/" .. record.id .. ".output.md") == 1 then
+                    record.recovery_path = config.dir .. "/" .. record.id .. ".output.md"
+                end
+                if record.helper_id or was_active then
+                    pending[record.id] = record
+                end
+                stop_record(record, function(stopped, stop_err)
+                    local function done(clean, cleanup_err)
+                        record.cleanup_done = clean == true
+                        record.state = record.path and "complete" or (record.cancelled and "cancelled" or "failed")
+                        record.error = record.error or (not record.path and "Capture interrupted; retry from an idle session" or nil)
+                        record.cleanup_error = nil
+                        if not clean then record.cleanup_error = cleanup_err end
                         persist(record)
+                        if clean then pending[record.id] = nil end
+                        if clean and record.path and record.recovery_path then
+                            vim.fn.delete(record.recovery_path)
+                            record.recovery_path = nil
+                            persist(record)
+                        end
+                        -- Only surface interrupted (crashed) captures in the new session's UI,
+                        -- never already-finished failures from an earlier/unrelated Neovim session,
+                        -- and never bind a prior session's process-local slot_id onto this session's slots.
+                        if not latest and was_active and not record.dismissed then
+                            latest = { id = record.id, state = record.state, path = record.path,
+                                error = record.error, cleanup_error = record.cleanup_error, recovery_path = record.recovery_path,
+                                request = { kind = record.kind, topic_id = record.topic_id, source = {
+                                    harness = record.harness, session = record.source_id, project = record.project,
+                                    slot_id = nil, reported = true, status = "idle",
+                                } }, helper_id = record.helper_id, cleanup_done = record.cleanup_done }
+                        end
+                        changed()
                     end
-                    if not latest then
-                        latest = { id = record.id, state = record.state, path = record.path,
-                            error = record.error, cleanup_error = record.cleanup_error, recovery_path = record.recovery_path,
-                            request = { kind = record.kind, topic_id = record.topic_id, source = {
-                                harness = record.harness, session = record.source_id, project = record.project,
-                                slot_id = record.slot_id, reported = true, status = "idle",
-                            } }, helper_id = record.helper_id, cleanup_done = record.cleanup_done }
+                    if not stopped then done(false, stop_err)
+                    elseif not record.helper_id and record.fork_pending then
+                        local msg = record.harness == "antigravity"
+                            and "Antigravity init response was lost; helper identity cannot be verified. No session was deleted."
+                            or "OpenCode fork response was lost; helper identity cannot be verified. No session was deleted."
+                        done(false, msg)
+                    elseif not record.helper_id then done(true)
+                    else
+                        if config.antigravity_dir and not record.antigravity_dir then record.antigravity_dir = config.antigravity_dir end
+                        if config.claude_projects and not record.claude_projects then record.claude_projects = config.claude_projects end
+                        adapter_for(record.harness).cleanup_record(record, done)
                     end
-                    changed()
-                end
-                if not stopped then done(false, stop_err)
-                elseif not record.helper_id and record.fork_pending then
-                    local msg = record.harness == "antigravity"
-                        and "Antigravity init response was lost; helper identity cannot be verified. No session was deleted."
-                        or "OpenCode fork response was lost; helper identity cannot be verified. No session was deleted."
-                    done(false, msg)
-                elseif not record.helper_id then done(true)
-                else
-                    if config.antigravity_dir and not record.antigravity_dir then record.antigravity_dir = config.antigravity_dir end
-                    adapter_for(record.harness).cleanup_record(record, done)
-                end
-            end)
+                end)
+            end
         end
     end
 end

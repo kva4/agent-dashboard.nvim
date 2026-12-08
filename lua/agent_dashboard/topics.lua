@@ -1,4 +1,6 @@
 local M = {}
+local config = require("agent_dashboard.config")
+local fs = require("agent_dashboard.fs")
 local platform = require("agent_dashboard.platform")
 local directory = vim.fn.stdpath("data") .. "/agent-dashboard/topics"
 local brief_limit = 150
@@ -7,6 +9,10 @@ local with_frontmatter
 
 local function join(...)
     return platform.join(...)
+end
+
+local function normalize_newlines(text)
+    return (text:gsub("\r\n", "\n"):gsub("\r", "\n"))
 end
 
 local function valid_id(id)
@@ -19,32 +25,17 @@ local function topic_dir(id)
 end
 
 local function read(path)
-    if vim.fn.filereadable(path) ~= 1 then return nil end
-    return table.concat(vim.fn.readfile(path), "\n")
+    return fs.read_text(path)
 end
 
 -- Exclusive creation prevents a concurrent capture (or a pre-existing file) from
 -- being silently overwritten. Writes are flushed before the descriptor is closed.
 local function write_new(path, text)
-    local fd, err = vim.uv.fs_open(path, "wx", 384)
-    if not fd then return nil, err or "File already exists" end
-    local offset = 0
-    local failure
-    while offset < #text do
-        local written, write_err = vim.uv.fs_write(fd, text:sub(offset + 1), offset)
-        if not written or written <= 0 then failure = write_err or "Write failed"; break end
-        offset = offset + written
-    end
-    if not failure then local ok, sync_err = vim.uv.fs_fsync(fd); if not ok then failure = sync_err or "Fsync failed" end end
-    local close_ok, close_err = vim.uv.fs_close(fd)
-    if not close_ok and not failure then failure = close_err or "Close failed" end
-    if failure then vim.uv.fs_unlink(path); return nil, failure end
-    return true
+    return fs.write_new(path, text)
 end
 
 function M.write_new(path, text)
-    if type(path) ~= "string" or type(text) ~= "string" then return nil, "Invalid write" end
-    return write_new(path, text)
+    return fs.write_new(path, text)
 end
 
 function M.capture_snapshot(id)
@@ -101,20 +92,21 @@ end
 -- Parse the intentionally small frontmatter format used by topics: scalar fields,
 -- simple lists, and one-level maps (used by note source metadata).
 local function parse_frontmatter(text)
-    if type(text) ~= "string" or not text:match("^%-%-%-%s*\n") then return {}, text or "" end
-    local lines = vim.split(text, "\n", { plain = true })
-    local metadata, section, list_key = {}, nil, nil
+    if type(text) ~= "string" then return {}, "" end
+    local normalized = normalize_newlines(text)
+    if not normalized:match("^%-%-%-%s*\n") then return {}, normalized end
+    local lines = vim.split(normalized, "\n", { plain = true })
+    local metadata, section = {}, nil
     local closing
     for index = 2, #lines do
         local line = lines[index]
         if line:match("^%-%-%-%s*$") then closing = index; break end
         local key, value = line:match("^([%w_%-]+):%s*(.-)%s*$")
         if key then
-            section, list_key = nil, nil
+            section = nil
             if value == "" then
                 metadata[key] = metadata[key] or {}
                 section = key
-                if key == "projects" then list_key = key end
             elseif value == "[]" then
                 metadata[key] = {}
             elseif value == "true" then
@@ -127,15 +119,14 @@ local function parse_frontmatter(text)
         else
             local item = line:match("^%s+%-%s+(.+)%s*$")
             local nested_key, nested_value = line:match("^%s+([%w_%-]+):%s*(.-)%s*$")
-            if item and list_key then
-                metadata[list_key] = metadata[list_key] or {}
-                table.insert(metadata[list_key], scalar(item))
+            if item and section then
+                table.insert(metadata[section], scalar(item))
             elseif nested_key and section then
                 metadata[section][nested_key] = scalar(nested_value)
             end
         end
     end
-    if not closing then return {}, text end
+    if not closing then return {}, normalized end
     return metadata, table.concat(lines, "\n", closing + 1)
 end
 
@@ -233,6 +224,7 @@ function M.setup(opts)
     end
     if type(opts.brief_max_lines) == "number" and opts.brief_max_lines > 0 then
         brief_limit = math.floor(opts.brief_max_lines)
+        config.set_brief_max_lines(brief_limit)
     end
 end
 
@@ -272,7 +264,6 @@ function M.for_cwd(cwd, topics)
     for _, topic in ipairs(topics or M.list()) do
         for _, project in ipairs(topic.projects) do
             if project_matches(project, cwd) then
-                topic.project_match = true
                 matching[#matching + 1] = topic
                 break
             end
@@ -389,9 +380,9 @@ function M.accept_proposal(id)
         local content = read(note)
         local metadata = parse_frontmatter(content)
         if metadata.consolidated ~= true and (not selected_notes or selected_notes[basename]) then
-            local lines = vim.split(content, "\n", { plain = true })
+            local lines = vim.split(normalize_newlines(content or ""), "\n", { plain = true })
             local closing, found
-            if lines[1] == "---" then
+            if lines[1] and lines[1]:match("^%-%-%-%s*$") then
                 for index = 2, #lines do
                     if lines[index]:match("^%-%-%-%s*$") then closing = index; break end
                 end
@@ -409,7 +400,8 @@ function M.accept_proposal(id)
                 table.insert(lines, 1, "consolidated: true")
                 table.insert(lines, 1, "---")
             end
-            vim.fn.writefile(lines, note)
+            local ok, write_err = fs.write_atomic(note, table.concat(lines, "\n") .. "\n")
+            if not ok then return nil, "Could not update note " .. basename .. ": " .. tostring(write_err) end
         end
     end
     consolidation_notes[id] = nil
@@ -461,10 +453,13 @@ function M.begin_consolidation(id, opts)
             if metadata.consolidated ~= true then pending[vim.fn.fnamemodify(note, ":t")] = true end
         end
     end
-    consolidation_notes[id] = pending
     local names = vim.tbl_keys(pending)
     local path = pending_notes_path(id)
-    if path then vim.fn.writefile({ vim.json.encode(names) }, path) end
+    if path then
+        local ok, write_err = fs.write_atomic(path, vim.json.encode(names))
+        if not ok then return nil, write_err end
+    end
+    consolidation_notes[id] = pending
     return names
 end
 
@@ -476,7 +471,7 @@ function M.export_skill(id, target)
     if target == "claude" then
         root = vim.fn.expand("~/.claude/skills")
     elseif target == "antigravity" then
-        root = platform.join(platform.antigravity_config_dir(), "skills")
+        root = platform.join(platform.antigravity_config_dir(config.get()), "skills")
     else
         return nil, "Unknown skill export target: " .. tostring(target)
     end

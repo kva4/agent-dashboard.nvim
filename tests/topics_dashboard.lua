@@ -177,6 +177,26 @@ assert(#notes == 2)
 assert(notes[2].source.session == nil and notes[2].source.harness == nil)
 assert(table.concat(vim.fn.readfile(notes[2].path), "\n"):find("brief.md:1-1", 1, true))
 
+-- Active visual mode note must cite the active visual selection lines, not stale '< / '> marks.
+do
+    vim.cmd("enew")
+    vim.api.nvim_buf_set_name(0, topic_dir .. "/active-visual.lua")
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "line one", "line two", "line three", "line four" })
+    -- Establish stale '< / '> marks on line 1.
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("V<Esc>", true, false, true), "xt", false)
+    -- Select lines 3..4 in active visual mode and invoke dashboard.note directly.
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("Vj", true, false, true), "xt", false)
+    dashboard.note("dashboard-notes")
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "xt", false)
+    local all_notes = topic_source.notes("dashboard-notes")
+    local latest_note_text = table.concat(vim.fn.readfile(all_notes[#all_notes].path), "\n")
+    assert(latest_note_text:find("line three\nline four", 1, true), latest_note_text)
+    assert(latest_note_text:find(":3-4`", 1, true), "expected active visual range 3-4, got: " .. latest_note_text)
+    vim.api.nvim_buf_delete(0, { force = true })
+end
+
 -- Sidebar acceptance shares command behavior, including edited proposals and
 -- stale-brief protection, without guessing from the attached/selected topic.
 local original_current, original_dismiss = capture.current, capture.dismiss
@@ -208,6 +228,8 @@ brief_result("new-capture-topic", 101)
 select_sidebar_row("^ 2 ")
 vim.api.nvim_feedkeys("A", "xt", false)
 assert(vim.fn.filereadable(proposal) == 1 and dismissed == 0, "unrelated slot cannot accept the latest proposal")
+vim.api.nvim_feedkeys("d", "xt", false)
+assert(dismissed == 0 and capture_result ~= nil, "unrelated slot cannot dismiss another slot's capture")
 local _, hint = select_sidebar_row("A accept")
 assert(hint:find("r review", 1, true))
 local proposal_buf = vim.fn.bufadd(proposal)

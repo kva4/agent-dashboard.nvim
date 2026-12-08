@@ -40,6 +40,30 @@ assert(topics.get("billing-migration").status == "active")
 assert(topics.get("billing-migration").title == "Billing # migration")
 assert(#topics.for_cwd(project .. "/nested") == 1)
 assert(#topics.for_cwd(root .. "/project-other") == 0)
+
+-- CRLF frontmatter and arbitrary YAML lists parse cleanly, and for_cwd does not mutate input topics.
+do
+    local crlf_dir = root .. "/topics/crlf-topic"
+    vim.fn.mkdir(crlf_dir, "p")
+    vim.fn.writefile({
+        "---\r",
+        'title: "CRLF Topic"\r',
+        "tags:\r",
+        "  - alpha\r",
+        "  - beta\r",
+        "projects:\r",
+        '  - "' .. project .. '"\r',
+        "---\r",
+        "CRLF body\r",
+    }, crlf_dir .. "/topic.md", "b")
+    local crlf = topics.get("crlf-topic")
+    assert(crlf and crlf.title == "CRLF Topic", vim.inspect(crlf))
+    assert(vim.deep_equal(crlf.tags, { "alpha", "beta" }), vim.inspect(crlf.tags))
+    assert(crlf.project_match == nil)
+    local matched = topics.for_cwd(project .. "/nested", { crlf })
+    assert(#matched == 1 and crlf.project_match == nil, "for_cwd must not mutate caller topic objects")
+    vim.fn.delete(crlf_dir, "rf")
+end
 vim.fn.mkdir(root .. "/topics/broken", "p")
 vim.fn.writefile({ "---", "source: not-a-map", "source:", "  url: broken", "---" },
     root .. "/topics/broken/topic.md")

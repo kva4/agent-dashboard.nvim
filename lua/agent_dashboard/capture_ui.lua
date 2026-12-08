@@ -227,6 +227,7 @@ function M.action(action, on_change)
         return ok, err
     elseif action == "error" then
         local buf = vim.api.nvim_create_buf(false, true)
+        vim.bo[buf].buftype, vim.bo[buf].bufhidden, vim.bo[buf].swapfile = "nofile", "wipe", false
         local source = job.request and job.request.source or {}
         local lines = { "Capture diagnostics", "", "State: " .. tostring(job.state),
             "Source: " .. tostring(source.harness) .. " / " .. tostring(source.session),
@@ -234,7 +235,7 @@ function M.action(action, on_change)
             "Save error: " .. tostring(job.error or "none"),
             "Helper cleanup error: " .. tostring(job.cleanup_error or "none"),
             "Saved path: " .. tostring(job.path or "none"),
-             "Recovery path: " .. tostring(job.recovery_path or "none"), "", "Press q or Esc to close" }
+            "Recovery path: " .. tostring(job.recovery_path or "none"), "", "Press q or Esc to close" }
         lines = buffer_lines(lines)
         vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines); vim.bo[buf].modifiable = false
         local width, height = math.min(70, vim.o.columns - 6), math.min(#lines, vim.o.lines - 4)
@@ -244,21 +245,29 @@ function M.action(action, on_change)
             row = math.max(0, math.floor((vim.o.lines - height) / 2)), col = math.max(0, math.floor((vim.o.columns - width) / 2)) })
         diagnostic_windows[win] = true
         opening = false
+        vim.api.nvim_create_autocmd("WinClosed", {
+            pattern = tostring(win),
+            once = true,
+            callback = function() diagnostic_windows[win] = nil end,
+        })
         local function quit()
             diagnostic_windows[win] = nil
             if vim.api.nvim_win_is_valid(win) then vim.api.nvim_win_close(win, true) end
+            if vim.api.nvim_buf_is_valid(buf) then vim.api.nvim_buf_delete(buf, { force = true }) end
         end
         vim.keymap.set("n", "q", quit, { buffer = buf, nowait = true }); vim.keymap.set("n", "<Esc>", quit, { buffer = buf, nowait = true })
         return true
     elseif action == "open" or action == "review" then
         if action == "review" and job.request and job.request.kind == "brief" and review_brief then
-            review_brief(job.request.topic_id); return true
+            if job.state ~= "complete" and not job.path then
+                return false, "Capture has no saved output yet"
+            end
+            review_brief(job.request.topic_id)
+            return true
         end
         local path = job.path or job.recovery_path
         if path then
-            if action == "review" and job.request and job.request.kind == "brief" and review_brief then
-                review_brief(job.request.topic_id)
-            elseif open_result then open_result(path)
+            if open_result then open_result(path)
             else vim.cmd("edit " .. vim.fn.fnameescape(path)) end
             return true
         end

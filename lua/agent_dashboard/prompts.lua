@@ -53,8 +53,8 @@ function M.updated_date()
     return (os.date("%B %d, %Y"):gsub(" 0(%d),", " %1,"))
 end
 
-function M.brief_guidance()
-    local limit = require("agent_dashboard.topics").brief_max_lines()
+function M.brief_guidance(limit)
+    limit = limit or require("agent_dashboard.config").get().topics.brief_max_lines or 150
     local date = M.updated_date()
     return string.format([[The brief is the first thing an agent reads when it starts a session on this topic, and only its
 first %d lines are delivered. It's an orientation page, not a log. A new agent should quickly learn
