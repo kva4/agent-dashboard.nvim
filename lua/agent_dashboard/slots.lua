@@ -7,6 +7,7 @@ local written = {}
 local id_patterns = {
     claude = "^[%x]+%-%x+%-%x+%-%x+%-%x+$",
     opencode = "^ses_[%w]+$",
+    antigravity = "^[%x]+%-%x+%-%x+%-%x+%-%x+$",
 }
 
 local function file_for(key)

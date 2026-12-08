@@ -2,8 +2,9 @@
 
                                                    *agent-dashboard.nvim*
 agent-dashboard.nvim provides a floating terminal dashboard for Claude Code,
-OpenCode, and other command-line agents. It can show live status, resume recent
-sessions, and send editor context to the selected terminal.
+OpenCode, Antigravity CLI (agy), and other command-line agents on Linux,
+macOS, and Windows. It can show live status, resume recent sessions, and send
+editor context to the selected terminal.
 
 ===============================================================================
 CONTENTS                                                  *agent-dashboard-contents*
@@ -23,7 +24,8 @@ See the project README for lazy.nvim setup and Claude/OpenCode reporter setup.
     require("agent_dashboard").setup({
       tmux = true,
       recent_limit = 10,
-      opencode_timeout = 5000, -- ms; Claude sessions show without waiting
+      opencode_timeout = 5000, -- ms; local sessions show without waiting
+      antigravity_timeout = 5000, -- ms; falls back to built-in Lua reader
       notifications = { enabled = true, macos = false },
     })
 
@@ -35,7 +37,8 @@ See the project README for lazy.nvim setup and Claude/OpenCode reporter setup.
 :AgentDashboard add              Create a terminal slot.
 :AgentDashboard restore          Recreate slots saved for this session or directory.
 :AgentDashboard send [kind]      Send selection, file, or location context.
-:AgentDashboard hooks            Print a Claude Code hooks JSON snippet.
+:AgentDashboard hooks [target]   Print a hooks/reporter JSON snippet
+                                  (claude, antigravity, antigravity-settings).
 
 The send kinds are:
 
@@ -73,8 +76,12 @@ require("agent_dashboard").focus_list()        Focus the sidebar.
 require("agent_dashboard").cycle_slot(delta)   Move between terminal slots.
 require("agent_dashboard").status()            Return the current badge symbol.
 require("agent_dashboard").send_context(kind)  Send selection/file/location.
-require("agent_dashboard").claude_hook_path()  Return the bundled hook path.
-require("agent_dashboard").hooks()             Return the hook JSON snippet.
+require("agent_dashboard").claude_hook_path()  Return the Claude hook path.
+require("agent_dashboard").antigravity_reporter_path()
+                                               Return the Antigravity reporter path.
+require("agent_dashboard").antigravity_settings()
+                                               Return Antigravity settings.json snippet.
+require("agent_dashboard").hooks([target])     Return a hook/reporter JSON snippet.
 
 The status() function returns one of |!| (blocked), |●| (working), |?| (unknown),
 |○| (idle), |✓| (unseen completion), or an empty string when no slot is active.
@@ -109,10 +116,18 @@ Quit and restart OpenCode in dashboard terminals after changing the reporter
 or its registration. Pending permissions and forms in sub-agent sessions also
 mark their owning session as blocked.
 
+Antigravity CLI uses the cross-platform Lua reporter at
+extras/antigravity/agent-dashboard-report.lua, executed via headless Neovim
+(no bash or jq dependency on Linux, macOS, or Windows). Merge the output of
+:AgentDashboard hooks antigravity-settings into
+~/.gemini/antigravity-cli/settings.json for live status (including blocked
+tool confirmations and live titles), and optionally merge
+:AgentDashboard hooks antigravity into ~/.gemini/config/hooks.json.
+
 ===============================================================================
 5. HEALTH                                                  *agent-dashboard-health*
 
 Run |:checkhealth| agent_dashboard to check command availability and whether the
-Claude Code and OpenCode reporters are configured.
+Claude Code, OpenCode, and Antigravity reporters are configured.
 
  vim:tw=78:ts=8:ft=help:norl:

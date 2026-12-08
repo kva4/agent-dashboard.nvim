@@ -23,8 +23,15 @@ jobs:
       - name: Install reporter dependency
         run: sudo apt-get update && sudo apt-get install -y jq
       - name: Run Neovim tests
-        run: nvim --headless -u NONE -i NONE -l tests/agent_dashboard.lua
+        run: |
+          nvim --headless -u NONE -i NONE -l tests/platform.lua
+          nvim --headless -u NONE -i NONE -l tests/agent_dashboard.lua
+          nvim --headless -u NONE -i NONE -l tests/antigravity.lua
+          nvim --headless -u NONE -i NONE -l tests/restore.lua
       - name: Check reporter syntax
-        run: bash -n extras/claude/agent-dashboard-report.sh && node --check extras/opencode/agent-dashboard-tui.js
+        run: |
+          bash -n extras/claude/agent-dashboard-report.sh
+          node --check extras/opencode/agent-dashboard-tui.js
+          nvim --headless -u NONE -i NONE -c "lua assert(loadfile('extras/antigravity/agent-dashboard-report.lua'))" -c "qa!"
       - name: Run OpenCode reporter tests
         run: node --test tests/opencode_reporter.mjs

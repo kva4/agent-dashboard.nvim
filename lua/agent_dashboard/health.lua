@@ -1,4 +1,5 @@
 local M = {}
+local platform = require("agent_dashboard.platform")
 
 local function executable(name)
     if vim.fn.executable(name) == 1 then
@@ -13,11 +14,86 @@ local function read(path)
     return table.concat(vim.fn.readfile(path), "\n")
 end
 
+local function check_antigravity()
+    local agy_dir = platform.antigravity_dir()
+    local agy_settings_path = platform.join(agy_dir, "settings.json")
+    local agy_hooks_path = platform.join(platform.antigravity_config_dir(), "hooks.json")
+    local agy_settings_text = read(agy_settings_path)
+    local agy_hooks_text = read(agy_hooks_path)
+
+    local status_configured, status_disabled, hooks_configured, hooks_disabled = false, false, false, false
+    if agy_settings_text then
+        local ok, settings = pcall(vim.json.decode, agy_settings_text)
+        if not ok or type(settings) ~= "table" then
+            vim.health.warn("Could not parse " .. agy_settings_path)
+        else
+            for _, key in ipairs({ "title", "statusLine" }) do
+                local block = settings[key]
+                if type(block) == "table" and type(block.command) == "string"
+                    and block.command:find("agent-dashboard-report.lua", 1, true) then
+                    if block.enabled == false then status_disabled = true
+                    else status_configured = true end
+                end
+            end
+        end
+    end
+
+    if agy_hooks_text then
+        local ok, hooks = pcall(vim.json.decode, agy_hooks_text)
+        if not ok or type(hooks) ~= "table" then
+            vim.health.warn("Could not parse " .. agy_hooks_path)
+        else
+            for _, spec in pairs(hooks) do
+                if type(spec) == "table" then
+                    local found = false
+                    for _, event in ipairs({ "SessionStart", "PreInvocation", "PostInvocation", "Stop" }) do
+                        for _, handler in ipairs(type(spec[event]) == "table" and spec[event] or {}) do
+                            if type(handler) == "table" and type(handler.command) == "string"
+                                and handler.command:find("agent-dashboard-report.lua", 1, true) then
+                                found = true
+                            end
+                        end
+                    end
+                    if found then
+                        if spec.enabled == false then hooks_disabled = true
+                        else hooks_configured = true end
+                    end
+                end
+            end
+        end
+    end
+
+    if status_configured then
+        vim.health.ok("Antigravity status reporter is configured in " .. agy_settings_path)
+    elseif status_disabled then
+        vim.health.warn("Antigravity status reporter is disabled in " .. agy_settings_path)
+    end
+    if hooks_configured then
+        vim.health.ok("Antigravity hooks reference agent-dashboard-report.lua")
+    elseif hooks_disabled then
+        vim.health.warn("Antigravity hooks referencing agent-dashboard-report.lua are disabled in " .. agy_hooks_path)
+    end
+    if not status_configured and not hooks_configured then
+        if vim.fn.executable("agy") == 1 or vim.fn.isdirectory(agy_dir) == 1 then
+            vim.health.warn("Antigravity reporter is not configured; run :AgentDashboard hooks antigravity-settings and/or :AgentDashboard hooks antigravity")
+        else
+            vim.health.info("Antigravity CLI settings not found at " .. agy_settings_path)
+        end
+    end
+
+    if vim.fn.executable("sqlite3") == 1 then
+        vim.health.ok("sqlite3 is on PATH (used for Antigravity session discovery)")
+    else
+        vim.health.info("sqlite3 is not on PATH; Antigravity session discovery will fall back to Python or the built-in Lua reader")
+    end
+end
+
 function M.check()
     vim.health.start("agent-dashboard.nvim")
     executable("jq")
     executable("claude")
     executable("opencode")
+    executable("agy")
 
     local settings_path = vim.fn.expand("~/.claude/settings.json")
     local settings_text = read(settings_path)
@@ -73,7 +149,7 @@ function M.check()
             local target = type(entry) == "table" and entry.package or entry
             if type(target) == "string" and target:sub(1, 1) ~= "-" then
                 target = target:gsub("^file://", "")
-                if target:sub(1, 1) ~= "/" then target = config_dir .. "/" .. target end
+                if not platform.is_abs(target) then target = config_dir .. "/" .. target end
                 local entrypoint = read(target .. "/tui.js")
                 if entrypoint and entrypoint:find("agent-dashboard-tui.js", 1, true)
                     and vim.fn.filereadable(target .. "/agent-dashboard-tui.js") == 1 then
@@ -97,6 +173,8 @@ function M.check()
     else
         vim.health.ok("OpenCode TUI reporter is configured")
     end
+
+    check_antigravity()
 end
 
 return M
