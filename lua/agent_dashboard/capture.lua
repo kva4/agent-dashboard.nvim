@@ -1,6 +1,7 @@
 -- Isolated topic capture. Only this coordinator writes results and owns helpers.
 local M = {}
 local model_history = require("agent_dashboard.capture_model_history")
+local platform = require("agent_dashboard.platform")
 local latest, config, sequence = nil, {}, 0
 local pending = {}
 local active_states = { starting = true, capturing = true, saving = true, cleaning = true }
@@ -88,7 +89,10 @@ local function cleanup(job, adapter)
     transition(job, "cleaning")
     if not job.helper_id then
         if job.fork_pending then
-            finish_cleanup(job, false, "OpenCode fork response was lost; helper identity cannot be verified. No session was deleted.")
+            local msg = job.request.source.harness == "antigravity"
+                and "Antigravity init response was lost; helper identity cannot be verified. No session was deleted."
+                or "OpenCode fork response was lost; helper identity cannot be verified. No session was deleted."
+            finish_cleanup(job, false, msg)
         else finish_cleanup(job, true) end
         return
     end
@@ -196,11 +200,11 @@ function M.validate(request)
         return nil, "Choose a topic and capture type"
     end
     local source = request.source
-    if (source.harness ~= "claude" and source.harness ~= "opencode")
+    if (source.harness ~= "claude" and source.harness ~= "opencode" and source.harness ~= "antigravity")
         or type(source.session) ~= "string" or source.session == "" or source.session == "none"
         or source.session == "unknown" or type(source.project) ~= "string" or source.project == ""
         or source.status ~= "idle" or source.reported ~= true then
-        return nil, "Capture requires an idle, reported Claude or OpenCode session"
+        return nil, "Capture requires an idle, reported Claude, OpenCode, or Antigravity session"
     end
     if vim.fn.isdirectory(source.project) ~= 1 then return nil, "Source project directory no longer exists" end
     local model, model_error = capture_model(request)
@@ -226,6 +230,7 @@ function M.start(request)
     sequence = sequence + 1
     local frozen = vim.deepcopy(request)
     frozen.model = capture_model(frozen)
+    if config.antigravity_dir and not frozen.antigravity_dir then frozen.antigravity_dir = config.antigravity_dir end
     local topics = require("agent_dashboard.topics")
     local snapshot
     if frozen.kind == "brief" then
@@ -321,14 +326,46 @@ end
 local function valid_record(record, filename)
     return type(record) == "table" and record.schema == 1 and record.workflow == workflow
         and type(record.id) == "string" and record.id:match("^%x+$") and #record.id == 32
-        and filename == config.dir .. "/" .. record.id .. ".json"
-        and (record.harness == "claude" or record.harness == "opencode")
+        and platform.same_path(filename, config.dir .. "/" .. record.id .. ".json")
+        and (record.harness == "claude" or record.harness == "opencode" or record.harness == "antigravity")
         and type(record.source_id) == "string" and type(record.project) == "string"
         and (not record.helper_id or record.helper_id ~= record.source_id)
 end
 
 -- PIDs can be reused. Verify the capture-specific marker before signalling one.
+local function stop_record_windows(record, callback)
+    if not record.pid or not platform.process_alive(record.pid) then callback(true); return end
+    local script = string.format("(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine", record.pid)
+    local ok = pcall(vim.system, { "powershell", "-NoProfile", "-Command", script }, { text = true, timeout = 10000 }, function(result)
+        vim.schedule(function()
+            if result.code ~= 0 or vim.trim(result.stdout or "") == "" then
+                if not platform.process_alive(record.pid) then callback(true)
+                else callback(false, "Recorded PID cannot be verified as this capture worker") end
+                return
+            end
+            local marker = record.harness == "claude" and record.helper_id or record.id
+            if not marker or not result.stdout:find(marker, 1, true) then
+                callback(false, "Recorded PID cannot be verified as this capture worker")
+                return
+            end
+            pcall(vim.uv.kill, record.pid, "sigterm")
+            local attempts = 0
+            local function wait()
+                if not platform.process_alive(record.pid) then callback(true)
+                elseif attempts >= 50 then callback(false, "Capture worker has not stopped")
+                else attempts = attempts + 1; vim.defer_fn(wait, 100) end
+            end
+            wait()
+        end)
+    end)
+    if not ok then callback(false, "Cannot confirm the capture worker stopped") end
+end
+
 local function stop_record(record, callback)
+    if platform.is_windows() then
+        stop_record_windows(record, callback)
+        return
+    end
     if not record.pid then
         if record.harness ~= "claude" or not record.helper_id then callback(true); return end
         -- The host may have crashed between spawn and persisting the PID. A
@@ -407,9 +444,15 @@ function M._reconcile()
                 end
                 if not stopped then done(false, stop_err)
                 elseif not record.helper_id and record.fork_pending then
-                    done(false, "OpenCode fork response was lost; helper identity cannot be verified. No session was deleted.")
+                    local msg = record.harness == "antigravity"
+                        and "Antigravity init response was lost; helper identity cannot be verified. No session was deleted."
+                        or "OpenCode fork response was lost; helper identity cannot be verified. No session was deleted."
+                    done(false, msg)
                 elseif not record.helper_id then done(true)
-                else adapter_for(record.harness).cleanup_record(record, done) end
+                else
+                    if config.antigravity_dir and not record.antigravity_dir then record.antigravity_dir = config.antigravity_dir end
+                    adapter_for(record.harness).cleanup_record(record, done)
+                end
             end)
         end
     end
@@ -418,7 +461,7 @@ end
 function M.setup(options)
     if busy() then return M end
     config = options or {}
-    config.dir = vim.fn.fnamemodify(config.dir or (vim.fn.stdpath("state") .. "/agent-dashboard/capture"), ":p"):gsub("/$", "")
+    config.dir = platform.normalize_path(vim.fn.fnamemodify(config.dir or (vim.fn.stdpath("state") .. "/agent-dashboard/capture"), ":p"))
     vim.fn.mkdir(config.dir, "p", 448)
     model_history.setup(config.dir .. "/model-history.json")
     pending = {}

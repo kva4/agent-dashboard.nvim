@@ -128,6 +128,10 @@ local function helper_path(request, helper_id)
     local root = vim.fn.expand("~/.claude/projects")
     local cwd = vim.uv.fs_realpath(request.source.project) or request.source.project
     local dirs = { cwd, request.source.project }
+    if vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1 then
+        dirs[#dirs + 1] = cwd:gsub("/", "\\")
+        dirs[#dirs + 1] = request.source.project:gsub("/", "\\")
+    end
     local seen = {}
     for _, project in ipairs(dirs) do
         local dir = root .. "/" .. project:gsub("[^%w%-]", "-")

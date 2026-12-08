@@ -350,13 +350,20 @@ do
     local loaded = slots_store.load(project)
     assert(#loaded == 1 and loaded[1].agent == "antigravity" and loaded[1].session == id_transcript)
 
-    -- Healthcheck for Antigravity settings & hooks.
+    -- Topics skill export for Antigravity.
+    local topics = require("agent_dashboard.topics")
+    topics.setup({ dir = root .. "/topics" })
+    assert(topics.create("agy-topic", { title = "Antigravity topic", projects = { project } }))
     local old_expand = vim.fn.expand
     vim.fn.expand = function(p)
         if p == "~/.gemini/config" then return agy_config end
         if p == "~/.gemini/antigravity-cli" then return agy_dir end
         return old_expand(p)
     end
+    local exported = assert(topics.export_skill("agy-topic", "antigravity"))
+    assert(exported == agy_config .. "/skills/topic-agy-topic/SKILL.md" and vim.fn.filereadable(exported) == 1)
+
+    -- Healthcheck for Antigravity settings & hooks.
     vim.fn.writefile({ vim.json.encode({
         title = { type = "command", command = "nvim --headless -u NONE -i NONE -l /plugin/agent-dashboard-report.lua status" },
     }) }, agy_dir .. "/settings.json")
@@ -407,8 +414,9 @@ do
         return orig_executable(name)
     end
 
-    dashboard.setup({ tmux = false, restore = false })
+    dashboard.setup({ tmux = false, restore = false, topics = { dir = root .. "/topics" }, capture_dir = root .. "/cap" })
     dashboard.toggle()
+    assert(dashboard.attach_topic(1, "agy-topic"))
     dashboard.focus_list()
     local sidebar_buf = vim.api.nvim_get_current_buf()
     local lines = vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)
@@ -422,7 +430,7 @@ do
     assert(vim.wait(1000, function() return #sent_cmds >= 1 end))
     assert(sent_cmds[1]:find("agy --conversation ", 1, true) and sent_cmds[1]:find(id_transcript, 1, true), sent_cmds[1])
 
-    -- Live status report updates title immediately and triggers Antigravity notifications.
+    -- Live status report updates title immediately, triggers Antigravity notification, and delivers topic on resume.
     local state_dirs = vim.fn.glob(vim.fn.stdpath("state") .. "/agent-dashboard/" .. vim.fn.getpid() .. "-*", false, true)
     local report_path = state_dirs[1] .. "/101.json"
     local notifications, orig_notify = {}, vim.notify
@@ -431,7 +439,8 @@ do
         slot = 101, time = os.time(), session = id_transcript, turn = 0,
         state = "idle", agent = "antigravity", title = "Live AGY Title", project = project,
     }) }, report_path)
-    assert(vim.wait(1600, function() return dashboard.status() == "○" end))
+    assert(vim.wait(1600, function() return #sent_cmds >= 2 end), "resumed AGY session delivers attached topic brief")
+    assert(sent_cmds[2]:find("Before we start, read the topic brief", 1, true))
 
     -- Hidden slot blocked notification names Antigravity (not OpenCode).
     dashboard.toggle() -- hide dashboard

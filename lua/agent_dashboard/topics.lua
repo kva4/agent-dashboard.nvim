@@ -1,11 +1,12 @@
 local M = {}
+local platform = require("agent_dashboard.platform")
 local directory = vim.fn.stdpath("data") .. "/agent-dashboard/topics"
 local brief_limit = 150
 local consolidation_notes = {}
 local with_frontmatter
 
 local function join(...)
-    return (table.concat({ ... }, "/"):gsub("/+$", ""))
+    return platform.join(...)
 end
 
 local function valid_id(id)
@@ -186,9 +187,7 @@ local function topic_metadata(id)
 end
 
 local function project_matches(project, cwd)
-    project = vim.fn.fnamemodify(vim.fn.expand(project), ":p"):gsub("/+$", "")
-    cwd = vim.fn.fnamemodify(cwd, ":p"):gsub("/+$", "")
-    return cwd == project or cwd:sub(1, #project + 1) == project .. "/"
+    return platform.path_in_project(project, cwd)
 end
 
 local function note_files(id)
@@ -230,7 +229,7 @@ end
 function M.setup(opts)
     opts = opts or {}
     if type(opts.dir) == "string" and opts.dir ~= "" then
-        directory = vim.fn.fnamemodify(vim.fn.expand(opts.dir), ":p"):gsub("/+$", "")
+        directory = platform.normalize_path(vim.fn.fnamemodify(vim.fn.expand(opts.dir), ":p"))
     end
     if type(opts.brief_max_lines) == "number" and opts.brief_max_lines > 0 then
         brief_limit = math.floor(opts.brief_max_lines)
@@ -469,10 +468,19 @@ function M.begin_consolidation(id, opts)
     return names
 end
 
-function M.export_skill(id)
+function M.export_skill(id, target)
     local topic = topic_metadata(id)
     if not topic then return nil, "Topic not found: " .. tostring(id) end
-    local path = vim.fn.expand("~/.claude/skills/topic-" .. id)
+    target = target or "claude"
+    local root
+    if target == "claude" then
+        root = vim.fn.expand("~/.claude/skills")
+    elseif target == "antigravity" then
+        root = platform.join(platform.antigravity_config_dir(), "skills")
+    else
+        return nil, "Unknown skill export target: " .. tostring(target)
+    end
+    local path = join(root, "topic-" .. id)
     local file = join(path, "SKILL.md")
     if vim.fn.filereadable(file) == 1
         and vim.fn.confirm("Replace existing topic skill " .. file .. "?", "&Yes\n&No", 2) ~= 1 then

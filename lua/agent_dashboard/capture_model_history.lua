@@ -1,7 +1,7 @@
 -- Model preferences are independent of helper ownership and capture output.
 local M = {}
 local path, last, recent
-local harnesses, kinds = { "claude", "opencode" }, { "note", "brief" }
+local harnesses, kinds = { "claude", "opencode", "antigravity" }, { "note", "brief" }
 
 function M.validate(harness, model)
     if model == nil then return true end
