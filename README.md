@@ -10,7 +10,7 @@ badge in tmux.
 ![agent-dashboard.nvim demo](assets/demo.gif)
 
 *The agents in this recording are simulated. The dashboard, status reporting,
-and session resume are the real plugin. See `assets/demo/`.*
+and session resume are the real plugin.*
 
 ## Why it exists
 
@@ -169,6 +169,13 @@ inserted into the selected running terminal using bracketed paste, preserving
 multiline selections without submitting them automatically.
 
 ## Topics
+
+![Topics and isolated capture demo](assets/topics.gif)
+
+*Attaching a topic, launching isolated brief capture (`c`), reviewing the
+side-by-side diff (`r`), and accepting the updated brief (`A`). The agent and
+model call are simulated; the dashboard, capture flow, and topic files are the
+real plugin.*
 
 Topics keep reviewed knowledge across agent sessions and projects as editable
 Markdown files. They are stored under
@@ -380,7 +387,7 @@ Linux, macOS, and Windows with no `bash` or `jq` requirement.
    into `~/.gemini/antigravity-cli/settings.json` (on Windows,
    `%USERPROFILE%\.gemini\antigravity-cli\settings.json`). Using `title` leaves
    your `statusLine` untouched while still reporting permission prompts
-   (`tool_confirmation_pending` / `reviewing`) and `/resume` switches.
+   (`tool_confirmation_pending` / `authenticating`) and `/resume` switches.
 2. **Topic brief injection on new sessions (optional, or as fallback status):**
    Run `:AgentDashboard hooks antigravity` and merge the `agent-dashboard` entry
    into `~/.gemini/config/hooks.json` (on Windows,
