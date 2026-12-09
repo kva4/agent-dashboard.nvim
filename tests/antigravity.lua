@@ -250,17 +250,14 @@ vim.fn.executable = orig_exec
 
 -- Cross-platform Lua reporter tests (`extras/antigravity/agent-dashboard-report.lua`).
 do
+    local fs = require("agent_dashboard.fs")
     local reporter = vim.fn.getcwd() .. "/extras/antigravity/agent-dashboard-report.lua"
     local report_dir = root .. "/reports"
     vim.fn.mkdir(report_dir, "p")
     local function run_reporter(action, payload, env_override)
-        local env = {}
-        for k, v in pairs(vim.fn.environ()) do
-            if not k:match("^NVIM_AGENT_") then env[k] = v end
-        end
-        for k, v in pairs(env_override or {}) do env[k] = v end
-        return vim.system({ "nvim", "--headless", "-u", "NONE", "-i", "NONE", "-l", reporter, action }, {
-            stdin = payload or "", env = env, clear_env = true, text = true, timeout = 5000,
+        local env = fs.clean_env(nil, env_override)
+        return vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-l", reporter, action }, {
+            stdin = payload or "", env = fs.system_env(env), clear_env = true, text = true, timeout = 5000,
         }):wait()
     end
 

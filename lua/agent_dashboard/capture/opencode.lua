@@ -71,7 +71,7 @@ local function http(h, method, path, body, callback)
         argv[#argv + 1] = h.v2 and "--data" or "--data-binary"; argv[#argv + 1] = json.encode(body)
     end
     vim.system(argv, { text = true, timeout = timeout * 1000,
-        cwd = h.request.source.project, env = h.env, clear_env = true }, function(r)
+        cwd = h.request.source.project, env = fs.system_env(h.env), clear_env = true }, function(r)
         vim.schedule(function()
             if r.code ~= 0 then callback(nil, redact(h, vim.trim((r.stderr or "") .. "\n" .. (r.stdout or ""))))
             elseif r.stdout == "" then callback(true)
@@ -370,7 +370,7 @@ function M.cleanup(request, helper_id, callback, h)
             or { "opencode", "session", "delete", helper_id }
         vim.system(args, {
             cwd = request.source.project, text = true, timeout = 60000,
-            env = h.v2 and safe_env(request, true) or h.env, clear_env = true,
+            env = fs.system_env(h.v2 and safe_env(request, true) or h.env), clear_env = true,
         }, function(result)
             vim.schedule(function()
                 if result.code == 0 then callback(true)
@@ -393,7 +393,7 @@ function M.cleanup_record(record, callback)
     local version, version_err = api_version()
     if not version then callback(false, version_err); return end
     if version == 2 then
-        local options = { cwd = record.project, text = true, timeout = 60000, env = safe_env({}, true), clear_env = true }
+        local options = { cwd = record.project, text = true, timeout = 60000, env = fs.system_env(safe_env({}, true)), clear_env = true }
         vim.system({ "opencode", "api", "GET", "/api/session/" .. record.helper_id }, options, function(result)
             vim.schedule(function()
                 if result.code ~= 0 then
@@ -420,7 +420,7 @@ function M.cleanup_record(record, callback)
         end)
         return
     end
-    local options = { cwd = record.project, text = true, env = safe_env({}), clear_env = true }
+    local options = { cwd = record.project, text = true, env = fs.system_env(safe_env({})), clear_env = true }
     vim.system({ "opencode", "export", record.helper_id }, options, function(exported)
         vim.schedule(function()
             if exported.code ~= 0 then

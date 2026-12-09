@@ -542,7 +542,7 @@ function M.clean_conversation(project, id, opts, callback)
         text = true,
         timeout = opts.timeout or 30000,
     }
-    if opts.env ~= nil then sys_opts.env = opts.env end
+    if opts.env ~= nil then sys_opts.env = opts.clear_env and fs.system_env(opts.env) or opts.env end
     if opts.clear_env ~= nil then sys_opts.clear_env = opts.clear_env end
     local ok, err = pcall(vim.system, { "agy", "conversations", "clean", "--yes", id }, sys_opts, function(result)
         vim.schedule(function()

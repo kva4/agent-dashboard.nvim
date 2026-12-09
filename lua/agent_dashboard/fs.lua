@@ -118,4 +118,23 @@ function M.clean_env(extra_strip_patterns, extra_vars)
     return env
 end
 
+-- Neovim < 0.11.3 passes `opts.env` straight to `uv.spawn` when `clear_env = true`
+-- without converting `{ K = V }` into `{ "K=V", ... }`, leaving the child with an
+-- empty environment (no PATH -> ENOENT). On those versions, attach the array form
+-- alongside the string keys so `uv.spawn` receives the full env while callers and
+-- tests inspecting `env.KEY` work identically across all Neovim versions.
+function M.system_env(env)
+    if type(env) ~= "table" or vim.fn.has("nvim-0.11.3") == 1 then
+        return env
+    end
+    local out = {}
+    for key, value in pairs(env) do
+        if type(key) == "string" then
+            out[key] = value
+            out[#out + 1] = key .. "=" .. tostring(value)
+        end
+    end
+    return out
+end
+
 return M

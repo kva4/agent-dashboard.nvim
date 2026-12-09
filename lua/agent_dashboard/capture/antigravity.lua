@@ -213,7 +213,7 @@ function M.start(request, prompt, ownership_callback, done)
 
     local spawn_ok, proc = pcall(vim.system, command, {
         cwd = request.source.project,
-        env = env,
+        env = fs.system_env(env),
         clear_env = true,
         stdin = stdin_payload,
         text = true,
