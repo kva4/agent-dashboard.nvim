@@ -155,7 +155,7 @@ same session or directory share one saved list, and the last one to change wins.
 ## Commands and editor context
 
 `:AgentDashboard` toggles the dashboard. Subcommands include `open N`, `add`, `restore`,
-`send [selection|file|location]`, and `hooks [claude|antigravity|antigravity-settings]`.
+`send [selection|file|location]`, `blocks [N]`, and `hooks [claude|antigravity|antigravity-settings]`.
 The `hooks` command prints a ready-to-paste JSON snippet using the installed
 reporter path and OS-appropriate command quoting (`sh -c` on Unix, `cmd /c` on
 Windows).
@@ -167,6 +167,40 @@ mappings can call `dashboard.send_context()` directly to send the active selecti
 Prefix a range, such as `:10,20AgentDashboard send`, to send those lines. Context is
 inserted into the selected running terminal using bracketed paste, preserving
 multiline selections without submitting them automatically.
+
+`:AgentDashboard blocks` lists the fenced code blocks from the selected slot's
+recent replies (or slot `N`'s) and copies the one you choose to the default
+register. The blocks are read from the session transcript, not the terminal
+screen, so long lines are not wrapped and the agent's interface (borders,
+bullets, indents) is not included. This works for Claude Code and Antigravity
+sessions whose slot has reported its session (see
+[Agent status reporting](#agent-status-reporting)); OpenCode is not supported yet.
+`dashboard.code_blocks(slot_id)` returns the same list (newest reply first), and
+`dashboard.pick_block({ slot = id, on_choice = fn })` hands the chosen block to
+your own function, for example to send it to a shell terminal.
+
+### Integrating with other plugins
+
+These functions let your configuration work with dashboard terminals, for
+example to switch between them and other terminals:
+
+| Function | Result |
+| --- | --- |
+| `slots()` | Slot ids in sidebar order. Ids stay fixed for the Neovim instance; indexes shift when a slot is removed, so store ids |
+| `slot_index(id)` / `selected_slot()` | A slot's position / the selected slot's id |
+| `open_slot(id, { list = true })` | Show a slot without toggling; `list` also opens the sidebar. Returns `false` for an unknown id |
+| `hide()`, `is_open()`, `list_visible()` | Hide the dashboard / whether any of it, or the sidebar, is shown |
+
+Each agent terminal buffer has `vim.b.agent_dashboard_slot` set to its slot id,
+and showing a slot fires `User AgentDashboardSlotEnter` with
+`{ slot, index, buf }` as the event data:
+
+```lua
+vim.api.nvim_create_autocmd("User", {
+    pattern = "AgentDashboardSlotEnter",
+    callback = function(event) print("agent slot", event.data.index) end,
+})
+```
 
 ## Topics
 
@@ -405,6 +439,7 @@ after updating its config.
 ```sh
 nvim --headless -u NONE -i NONE -l tests/platform.lua
 nvim --headless -u NONE -i NONE -l tests/agent_dashboard.lua
+nvim --headless -u NONE -i NONE -l tests/api.lua
 nvim --headless -u NONE -i NONE -l tests/antigravity.lua
 nvim --headless -u NONE -i NONE -l tests/restore.lua
 nvim --headless -u NONE -i NONE -l tests/topics.lua

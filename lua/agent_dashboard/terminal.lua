@@ -70,6 +70,8 @@ local function start_terminal(id, command)
     vim.bo[buf].bufhidden = "hide"
     vim.bo[buf].buflisted = false
     vim.bo[buf].swapfile = false
+    -- Lets other code tell which slot a terminal buffer belongs to.
+    vim.b[buf].agent_dashboard_slot = id
 
     local function map(key, modes, callback, desc)
         if type(key) == "string" and key ~= "" then
@@ -192,6 +194,11 @@ function M.open_slot(id, command, session)
     status_mod.mark_seen(id, deps.render)
     deps.render()
     vim.cmd("startinsert")
+    vim.api.nvim_exec_autocmds("User", {
+        pattern = "AgentDashboardSlotEnter",
+        modeline = false,
+        data = { slot = id, index = state.slot_index(id), buf = state.terminals[id].bufnr },
+    })
 end
 
 function M.cycle_slot(delta)

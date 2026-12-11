@@ -194,4 +194,37 @@ function M.delete(session, cwd, callback, opts)
     callback(true)
 end
 
+-- Finds the transcript file of a session. Claude Code stores it under the
+-- directory it was started in, so the slot's project is tried first; the
+-- other project directories are searched only when that misses.
+function M.transcript_path(session_id, project, opts)
+    if not harnesses.valid_uuid(session_id) then return nil, "Invalid Claude session id" end
+    local root = platform.claude_projects_dir(opts)
+    local file = session_id .. ".jsonl"
+    local tried = {}
+    local function try(dir)
+        if not dir or tried[dir] then return nil end
+        tried[dir] = true
+        local path = dir .. "/" .. file
+        local stat = vim.uv.fs_stat(path)
+        return stat and stat.type == "file" and path or nil
+    end
+    if type(project) == "string" and project ~= "" then
+        for _, cwd in ipairs({ project, vim.uv.fs_realpath(project) }) do
+            local found = try(root .. "/" .. cwd:gsub("[^%w%-]", "-"))
+            if found then return found end
+        end
+    end
+    local scan = vim.uv.fs_scandir(root)
+    while scan do
+        local name, kind = vim.uv.fs_scandir_next(scan)
+        if not name then break end
+        if kind == "directory" then
+            local found = try(root .. "/" .. name)
+            if found then return found end
+        end
+    end
+    return nil, "Claude transcript not found for session " .. session_id
+end
+
 return M

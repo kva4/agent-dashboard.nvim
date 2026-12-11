@@ -12,6 +12,7 @@ local capture_ui = require("agent_dashboard.capture_ui")
 local state = require("agent_dashboard.state")
 local terminal = require("agent_dashboard.terminal")
 local ui = require("agent_dashboard.ui")
+local blocks = require("agent_dashboard.blocks")
 
 local function canonical_path(path)
     return platform.path_key(vim.uv.fs_realpath(path) or vim.fn.fnamemodify(path, ":p"))
@@ -318,6 +319,38 @@ function M.browse_skills()
     end)
 end
 
+-- Lets the user choose one code block from a slot's recent replies. Without
+-- opts.on_choice the block is copied to the default register.
+function M.pick_block(opts)
+    opts = opts or {}
+    local found, err = blocks.list(opts.slot, opts)
+    if not found then
+        vim.notify(err, vim.log.levels.WARN)
+        return
+    end
+    if #found == 0 then
+        vim.notify("No code blocks in this session's recent replies", vim.log.levels.INFO)
+        return
+    end
+    local on_choice = opts.on_choice or function(block)
+        local register = vim.v.register ~= "" and vim.v.register or '"'
+        vim.fn.setreg(register, block.text)
+        local count = select(2, block.text:gsub("\n", "")) + 1
+        vim.notify("Copied " .. count .. " line" .. (count == 1 and "" or "s") .. " to register " .. register)
+    end
+    vim.ui.select(found, {
+        prompt = "Code block",
+        format_item = function(block)
+            local first = vim.trim(block.text:match("^[^\n]*"))
+            local count = select(2, block.text:gsub("\n", "")) + 1
+            local lang = block.lang ~= "" and ("[" .. block.lang .. "] ") or ""
+            return lang .. first .. (count > 1 and ("  (+" .. (count - 1) .. " lines)") or "")
+        end,
+    }, function(block)
+        if block then on_choice(block) end
+    end)
+end
+
 local function handle_topic_command(args)
     local action, id = args[2], args[3]
     if action == "new" then
@@ -404,7 +437,7 @@ function M.complete(arg_lead, cmd_line)
     end
     if #tokens <= 1 then
         candidates = {
-            "toggle", "open", "add", "restore", "send", "topic",
+            "toggle", "open", "add", "restore", "send", "blocks", "topic",
             "note", "distill", "brief", "consolidate", "skills", "hooks",
         }
     elseif #tokens == 2 then
@@ -414,7 +447,7 @@ function M.complete(arg_lead, cmd_line)
             candidates = { "claude", "antigravity", "antigravity-settings" }
         elseif sub == "topic" then
             candidates = { "new", "open", "list", "attach", "detach", "export-skill" }
-        elseif sub == "open" then
+        elseif sub == "open" or sub == "blocks" then
             for i = 1, math.max(1, #state.slots) do candidates[#candidates + 1] = tostring(i) end
         elseif sub == "note" or sub == "distill" then
             candidates = topic_ids()
@@ -472,6 +505,13 @@ function M.register()
             handle_consolidate_command(args, true)
         elseif action == "consolidate" then
             handle_consolidate_command(args)
+        elseif action == "blocks" then
+            local index = args[2] and tonumber(args[2])
+            if args[2] and not (index and state.slots[index]) then
+                vim.notify("Usage: AgentDashboard blocks [N]", vim.log.levels.WARN)
+            else
+                M.pick_block({ slot = index and state.slots[index] or nil })
+            end
         elseif action == "skills" then
             M.browse_skills()
         elseif action == "hooks" then
@@ -480,7 +520,7 @@ function M.register()
             else vim.notify(err, vim.log.levels.WARN) end
         else
             vim.notify(
-                "Usage: AgentDashboard [toggle|open N|add|restore|send|topic|note|distill|brief|consolidate|skills|hooks]",
+                "Usage: AgentDashboard [toggle|open N|add|restore|send|blocks [N]|topic|note|distill|brief|consolidate|skills|hooks]",
                 vim.log.levels.WARN
             )
         end

@@ -17,6 +17,19 @@ function M.read_all(path)
     return M.read_range(path, 0, info.size)
 end
 
+-- Reads at most the last max_bytes of a file. When the file is longer, the
+-- partial first line is dropped so callers only see whole lines.
+function M.read_tail(path, max_bytes)
+    local info = vim.uv.fs_stat(path)
+    if not info or info.type ~= "file" then return nil end
+    local size = info.size or 0
+    if size <= max_bytes then return M.read_all(path) end
+    local data = M.read_range(path, size - max_bytes, max_bytes)
+    if not data then return nil end
+    local newline = data:find("\n", 1, true)
+    return newline and data:sub(newline + 1) or ""
+end
+
 function M.read_text(path, flags)
     if vim.fn.filereadable(path) ~= 1 then return nil end
     local ok, lines = pcall(vim.fn.readfile, path, flags or "")

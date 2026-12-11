@@ -58,6 +58,41 @@ M.claude_hook_path = harnesses.claude_hook_path
 M.antigravity_reporter_path = harnesses.antigravity_reporter_path
 M.antigravity_settings = harnesses.antigravity_settings
 M.hooks = harnesses.hooks
+M.pick_block = commands.pick_block
+M.hide = ui.hide
+M.list_visible = state.list_visible
+M.slot_index = state.slot_index
+
+-- Slot ids stay the same for the life of the Neovim instance; indexes shift
+-- when a slot is removed, so integrations should store ids.
+function M.slots()
+    return vim.deepcopy(state.slots)
+end
+
+function M.selected_slot()
+    return state.selected
+end
+
+function M.is_open()
+    return state.valid_win(state.terminal_win) or state.list_visible()
+end
+
+-- Shows a slot without toggling: an already visible slot stays visible.
+-- opts.list also opens the sidebar. Returns false for an unknown slot id.
+function M.open_slot(id, opts)
+    if type(id) ~= "number" or not state.terminals[id] then return false end
+    if opts and opts.list and not state.list_visible() then
+        state.selected = id
+        ui.toggle()
+    else
+        terminal.open_slot(id)
+    end
+    return state.selected == id and state.valid_win(state.terminal_win) or false
+end
+
+function M.code_blocks(slot_id, opts)
+    return require("agent_dashboard.blocks").list(slot_id, opts)
+end
 
 function M.setup(opts)
     if state.timer then return end
